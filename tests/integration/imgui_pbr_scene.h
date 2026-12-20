@@ -5,6 +5,8 @@
 #include <string>
 #include <vector>
 
+#include "rhi_c.h"
+
 namespace rookie::rhi::test {
 
 inline constexpr uint8_t kPbrSceneBackground[4] = {16, 20, 28, 255};
@@ -22,6 +24,7 @@ struct PbrSceneConfig {
     // Single HLSL source path; RHI itself compiles VSMain/PSMain at runtime and caches
     // them using driver/API/compiler metadata plus the shader content hash.
     const char* shader_path = "tests/shaders/pbr.hlsl";
+    uint32_t backend = RHI_BACKEND_VULKAN;
 };
 
 struct PbrSceneFrame {

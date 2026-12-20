@@ -28,9 +28,10 @@ base::Result<std::unique_ptr<BackendDevice>> create_backend_device(
     switch (backend) {
         case RHI_BACKEND_VULKAN:
             return create_vulkan_device(desc);
+        case RHI_BACKEND_GL:
+            return create_gl_device(desc);
         case RHI_BACKEND_D3D12:
         case RHI_BACKEND_METAL:
-        case RHI_BACKEND_GL:
         case RHI_BACKEND_GLES:
             return create_unsupported_backend(backend);
         default:

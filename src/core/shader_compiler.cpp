@@ -611,9 +611,9 @@ rhi_status_t CompileHlslFromFile(rhi_device* device, const char* shader_path, ui
         }
         return RHI_ERR_INVALID_ARGUMENT;
     }
-    if (device->backend != RHI_BACKEND_VULKAN) {
+    if (device->backend != RHI_BACKEND_VULKAN && device->backend != RHI_BACKEND_GL) {
         if (error != nullptr) {
-            *error = "runtime HLSL compilation is only supported on the Vulkan backend";
+            *error = "runtime HLSL compilation is only supported on Vulkan/GL backends";
         }
         return RHI_ERR_UNSUPPORTED;
     }

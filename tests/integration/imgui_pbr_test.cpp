@@ -134,6 +134,53 @@ TEST(ImGuiPbrScene, DrawsShadedSphereThroughImGuiAndRhi) {
     }
 }
 
+TEST(ImGuiPbrScene, DrawsShadedSphereThroughOpenGlBackend) {
+    PbrSceneConfig config;
+    config.width = 320;
+    config.height = 240;
+    config.backend = RHI_BACKEND_GL;
+    config.material.base_color[0] = 0.95F;
+    config.material.base_color[1] = 0.64F;
+    config.material.base_color[2] = 0.54F;
+    config.material.metallic = 1.0F;
+    config.material.roughness = 0.30F;
+
+    const PbrSceneFrame frame = RenderPbrScene(config);
+    EXPECT_TRUE(frame.rendered_with_rhi) << frame.error;
+    EXPECT_TRUE(frame.error.empty()) << frame.error;
+    EXPECT_EQ(frame.backend, RHI_BACKEND_GL);
+    EXPECT_EQ(frame.draw_calls, 1u);
+    ASSERT_EQ(frame.width, config.width);
+    ASSERT_EQ(frame.height, config.height);
+    ASSERT_EQ(frame.rgba.size(),
+              static_cast<size_t>(frame.width) * static_cast<size_t>(frame.height) * 4U);
+
+    const uint8_t background[4] = {kPbrSceneBackground[0], kPbrSceneBackground[1],
+                                   kPbrSceneBackground[2], kPbrSceneBackground[3]};
+    const ImageStats stats = compute_stats(frame, background);
+    EXPECT_GT(stats.foreground_pixels, config.width * config.height / 8);
+    EXPECT_LT(stats.foreground_pixels, config.width * config.height * 4 / 5);
+    EXPECT_GT(stats.max_luma, 200.0F);
+    EXPECT_GT(stats.luma_variance, 250.0F);
+
+    EXPECT_EQ(frame.rgba[0], background[0]);
+    EXPECT_EQ(frame.rgba[1], background[1]);
+    EXPECT_EQ(frame.rgba[2], background[2]);
+
+    const size_t center = (static_cast<size_t>(frame.height / 2) *
+                               static_cast<size_t>(frame.width) +
+                           static_cast<size_t>(frame.width / 2)) * 4U;
+    const int center_diff = std::abs(static_cast<int>(frame.rgba[center + 0U]) - background[0]) +
+                            std::abs(static_cast<int>(frame.rgba[center + 1U]) - background[1]) +
+                            std::abs(static_cast<int>(frame.rgba[center + 2U]) - background[2]);
+    EXPECT_GT(center_diff, 30);
+
+    const char* output = std::getenv("RHI_IMGUI_PBR_OUTPUT");
+    if (output != nullptr && output[0] != '\0') {
+        EXPECT_TRUE(WritePpm(output, frame)) << "output=" << output;
+    }
+}
+
 TEST(ImGuiPbrScene, MetallicAndRoughnessChangePbrResponse) {
     PbrSceneConfig smooth_metal;
     smooth_metal.width = 224;

@@ -43,10 +43,9 @@ TEST(Device, RejectsInvalidDescAndBackend) {
 }
 
 TEST(Device, UnsupportedBackendsReportCapabilityError) {
-    const uint32_t backends[] = {RHI_BACKEND_D3D12, RHI_BACKEND_METAL, RHI_BACKEND_GL,
-                                 RHI_BACKEND_GLES};
-    const char* names[] = {"d3d12", "metal", "gl", "gles"};
-    for (size_t i = 0; i < 4; ++i) {
+    const uint32_t backends[] = {RHI_BACKEND_D3D12, RHI_BACKEND_METAL, RHI_BACKEND_GLES};
+    const char* names[] = {"d3d12", "metal", "gles"};
+    for (size_t i = 0; i < 3; ++i) {
         rhi_device_desc_t desc = make_desc(backends[i]);
         EXPECT_EQ(rhi_device_create(&desc), nullptr);
         EXPECT_EQ(rhi_get_last_error(nullptr, 0), RHI_ERR_UNSUPPORTED);

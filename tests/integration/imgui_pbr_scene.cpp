@@ -296,7 +296,7 @@ PbrSceneFrame RenderPbrScene(const PbrSceneConfig& config) {
     SceneRhi rhi;
     rhi_device_desc_t device_desc{};
     device_desc.struct_size = sizeof(device_desc);
-    device_desc.backend = RHI_BACKEND_VULKAN;
+    device_desc.backend = config.backend;
     device_desc.flags = RHI_DEVICE_VALIDATION;
     device_desc.adapter_index = 0;
     device_desc.app_name = "rookie_rhi_imgui_pbr_scene";

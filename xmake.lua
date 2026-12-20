@@ -8,6 +8,7 @@ add_repositories("rookie-rhi-repo build_tools/xmake_repo")
 add_requires("gtest v1.17.0")
 add_requires("imgui v1.92.9")
 add_requires("dxc 1.8.2405")
+add_requires("spirv-cross 1.3.268+0")
 
 option("rookie_base_mode")
     set_default("submodule")
@@ -97,13 +98,15 @@ target("rookie_rhi")
         add_links("rookie_base", {public = true})
     end
     add_includedirs("src", {public = true})
-    add_packages("dxc")
+    add_includedirs("src/backends/gl/khronos")
+    add_packages("dxc", "spirv-cross")
     add_defines("RHI_ENABLE_PERF_MARKERS=1", {public = true})
     add_defines('RHI_DXC_PACKAGE_VERSION="1.8.2405"')
     add_files("src/rhi_status_bridge.cpp")
     add_files("src/core/*.cpp")
     add_files("src/backends/*.cpp")
     add_files("src/backends/vulkan/*.cpp")
+    add_files("src/backends/gl/*.cpp")
     add_files("src/backends/stub/*.cpp")
     add_headerfiles(
         "src/rhi_c.h",
@@ -118,11 +121,11 @@ target("rookie_rhi")
         {rootdir = "src"})
     set_prefixdir("/", {includedir = "include", libdir = "libs"})
     if is_plat("linux") then
-        add_shflags("-l:libvulkan.so.1", {force = true})
+        add_shflags("-l:libvulkan.so.1", "-l:libEGL.so.1", "-l:libGL.so.1", {force = true})
         add_rpathdirs("$ORIGIN")
         add_syslinks("dl", "pthread")
     elseif is_plat("windows") then
-        add_syslinks("vulkan-1")
+        add_syslinks("vulkan-1", "opengl32", "user32", "gdi32")
     end
     after_build(function (target)
         local pkgs = target:pkgs()
