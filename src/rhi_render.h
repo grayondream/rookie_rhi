@@ -1,0 +1,95 @@
+#ifndef RHI_RENDER_H
+#define RHI_RENDER_H
+
+#include "rhi_types.h"
+#include "rhi_resource.h"
+#include "rhi_shader.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define RHI_PIPELINE_PUSH_CONSTANT_MAX_SIZE 128u
+
+typedef enum rhi_vertex_format_t {
+    RHI_VERTEX_FORMAT_UNKNOWN = 0,
+    RHI_VERTEX_FORMAT_FLOAT2,
+    RHI_VERTEX_FORMAT_FLOAT3,
+    RHI_VERTEX_FORMAT_FLOAT4,
+    RHI_VERTEX_FORMAT_UBYTE4_UNORM,
+} rhi_vertex_format_t;
+
+typedef struct rhi_vertex_attribute_desc_t {
+    uint32_t location;
+    uint32_t format;
+    uint32_t offset;
+} rhi_vertex_attribute_desc_t;
+
+typedef enum rhi_cull_mode_t {
+    RHI_CULL_NONE = 0,
+    RHI_CULL_FRONT,
+    RHI_CULL_BACK,
+} rhi_cull_mode_t;
+
+typedef enum rhi_index_type_t {
+    RHI_INDEX_TYPE_UINT16 = 0,
+    RHI_INDEX_TYPE_UINT32,
+} rhi_index_type_t;
+
+typedef enum rhi_load_op_t {
+    RHI_LOAD_OP_LOAD = 0,
+    RHI_LOAD_OP_CLEAR,
+} rhi_load_op_t;
+
+typedef struct rhi_pipeline_desc_t {
+    uint32_t struct_size;
+    const uint32_t* vertex_spirv;
+    uint64_t vertex_spirv_size;
+    const uint32_t* fragment_spirv;
+    uint64_t fragment_spirv_size;
+    uint32_t vertex_stride;
+    const rhi_vertex_attribute_desc_t* vertex_attributes;
+    uint32_t vertex_attribute_count;
+    uint32_t color_format;
+    uint32_t push_constant_size;
+    uint32_t push_constant_stages;
+    uint32_t cull_mode;
+    const char* vertex_entry_point;   /* raw SPIR-V: NULL => "main"; HLSL path: NULL => VSMain */
+    const char* fragment_entry_point; /* raw SPIR-V: NULL => "main"; HLSL path: NULL => PSMain */
+    /* Optional HLSL source paths. When set, RHI compiles/caches them internally and
+     * overrides the corresponding *_spirv fields; raw SPIR-V stays supported. */
+    const char* vertex_shader_path;
+    const char* fragment_shader_path;
+} rhi_pipeline_desc_t;
+
+RHI_API rhi_pipeline_t rhi_pipeline_create(rhi_device_t device, const rhi_pipeline_desc_t* desc);
+RHI_API void rhi_pipeline_destroy(rhi_pipeline_t pipeline);
+
+typedef struct rhi_render_target_desc_t {
+    uint32_t struct_size;
+    rhi_resource_t color_texture;
+    uint32_t load_op;
+    float clear_color[4];
+} rhi_render_target_desc_t;
+
+RHI_API void rhi_cmd_begin_render(rhi_cmd_t cmd, const rhi_render_target_desc_t* target);
+RHI_API void rhi_cmd_end_render(rhi_cmd_t cmd);
+RHI_API void rhi_cmd_bind_pipeline(rhi_cmd_t cmd, rhi_pipeline_t pipeline);
+RHI_API void rhi_cmd_bind_vertex_buffer(rhi_cmd_t cmd, rhi_resource_t buffer, uint64_t offset);
+RHI_API void rhi_cmd_bind_index_buffer(rhi_cmd_t cmd, rhi_resource_t buffer, uint64_t offset,
+                                       uint32_t index_type);
+RHI_API void rhi_cmd_push_constants(rhi_cmd_t cmd, uint32_t stage_mask, uint32_t offset,
+                                    uint32_t size, const void* data);
+RHI_API void rhi_cmd_draw(rhi_cmd_t cmd, uint32_t vertex_count, uint32_t instance_count,
+                          uint32_t first_vertex, uint32_t first_instance);
+RHI_API void rhi_cmd_draw_indexed(rhi_cmd_t cmd, uint32_t index_count, uint32_t instance_count,
+                                  uint32_t first_index, int32_t vertex_offset,
+                                  uint32_t first_instance);
+RHI_API void rhi_cmd_copy_texture_to_buffer(rhi_cmd_t cmd, rhi_resource_t texture,
+                                            rhi_resource_t buffer, uint64_t buffer_offset);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* RHI_RENDER_H */

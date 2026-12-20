@@ -1,0 +1,298 @@
+#include "backends/vulkan/vulkan_internal.h"
+
+#include <string>
+#include <utility>
+#include <vector>
+
+#include "rhi_status_bridge.h"
+
+namespace rookie::rhi::vk {
+namespace {
+
+base::Status vk_error(const char* call, VkResult result) {
+    if (result == VK_ERROR_OUT_OF_DEVICE_MEMORY || result == VK_ERROR_OUT_OF_HOST_MEMORY) {
+        return make_status(RHI_ERR_OUT_OF_MEMORY,
+                           std::string("vulkan: ") + call + " failed (VkResult " +
+                               std::to_string(result) + ")");
+    }
+    if (result == VK_ERROR_DEVICE_LOST) {
+        return make_status(RHI_ERR_DEVICE_LOST,
+                           std::string("vulkan: ") + call + " failed (VkResult " +
+                               std::to_string(result) + ")");
+    }
+    return make_status(RHI_ERR_BACKEND, std::string("vulkan: ") + call + " failed (VkResult " +
+                                             std::to_string(result) + ")");
+}
+
+VkFormat to_vk_color_format(uint32_t format) {
+    switch (format) {
+        case RHI_FORMAT_R8_UNORM:
+            return VK_FORMAT_R8_UNORM;
+        case RHI_FORMAT_R8_SNORM:
+            return VK_FORMAT_R8_SNORM;
+        case RHI_FORMAT_R8_UINT:
+            return VK_FORMAT_R8_UINT;
+        case RHI_FORMAT_RG8_UNORM:
+            return VK_FORMAT_R8G8_UNORM;
+        case RHI_FORMAT_RG8_SNORM:
+            return VK_FORMAT_R8G8_SNORM;
+        case RHI_FORMAT_RG8_UINT:
+            return VK_FORMAT_R8G8_UINT;
+        case RHI_FORMAT_RGBA8_UNORM:
+            return VK_FORMAT_R8G8B8A8_UNORM;
+        case RHI_FORMAT_RGBA8_SRGB:
+            return VK_FORMAT_R8G8B8A8_SRGB;
+        case RHI_FORMAT_BGRA8_UNORM:
+            return VK_FORMAT_B8G8R8A8_UNORM;
+        case RHI_FORMAT_BGRA8_SRGB:
+            return VK_FORMAT_B8G8R8A8_SRGB;
+        case RHI_FORMAT_RGBA16_UNORM:
+            return VK_FORMAT_R16G16B16A16_UNORM;
+        case RHI_FORMAT_RGBA16_FLOAT:
+            return VK_FORMAT_R16G16B16A16_SFLOAT;
+        case RHI_FORMAT_R32_FLOAT:
+            return VK_FORMAT_R32_SFLOAT;
+        case RHI_FORMAT_RG16_FLOAT:
+            return VK_FORMAT_R16G16_SFLOAT;
+        case RHI_FORMAT_RGBA32_FLOAT:
+            return VK_FORMAT_R32G32B32A32_SFLOAT;
+        default:
+            return VK_FORMAT_UNDEFINED;
+    }
+}
+
+VkFormat to_vk_vertex_format(uint32_t format) {
+    switch (format) {
+        case RHI_VERTEX_FORMAT_FLOAT2:
+            return VK_FORMAT_R32G32_SFLOAT;
+        case RHI_VERTEX_FORMAT_FLOAT3:
+            return VK_FORMAT_R32G32B32_SFLOAT;
+        case RHI_VERTEX_FORMAT_FLOAT4:
+            return VK_FORMAT_R32G32B32A32_SFLOAT;
+        case RHI_VERTEX_FORMAT_UBYTE4_UNORM:
+            return VK_FORMAT_R8G8B8A8_UNORM;
+        default:
+            return VK_FORMAT_UNDEFINED;
+    }
+}
+
+VkShaderStageFlags to_vk_shader_stages(uint32_t mask) {
+    VkShaderStageFlags flags = 0;
+    if ((mask & RHI_SHADER_STAGE_VERTEX) != 0u) {
+        flags |= VK_SHADER_STAGE_VERTEX_BIT;
+    }
+    if ((mask & RHI_SHADER_STAGE_FRAGMENT) != 0u) {
+        flags |= VK_SHADER_STAGE_FRAGMENT_BIT;
+    }
+    if ((mask & RHI_SHADER_STAGE_COMPUTE) != 0u) {
+        flags |= VK_SHADER_STAGE_COMPUTE_BIT;
+    }
+    return flags;
+}
+
+VkCullModeFlags to_vk_cull_mode(uint32_t mode) {
+    switch (mode) {
+        case RHI_CULL_FRONT:
+            return VK_CULL_MODE_FRONT_BIT;
+        case RHI_CULL_BACK:
+            return VK_CULL_MODE_BACK_BIT;
+        case RHI_CULL_NONE:
+        default:
+            return VK_CULL_MODE_NONE;
+    }
+}
+
+base::Result<VkShaderModule> create_shader_module(VkDevice device, const uint32_t* code,
+                                                  uint64_t size_bytes) {
+    VkShaderModuleCreateInfo info{};
+    info.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+    info.codeSize = static_cast<size_t>(size_bytes);
+    info.pCode = code;
+    VkShaderModule module = VK_NULL_HANDLE;
+    const VkResult result = vkCreateShaderModule(device, &info, nullptr, &module);
+    if (result != VK_SUCCESS) {
+        return vk_error("vkCreateShaderModule", result);
+    }
+    return module;
+}
+
+}  // namespace
+
+VulkanPipeline::VulkanPipeline(VulkanDevice* device, VkPipeline pipeline, VkPipelineLayout layout,
+                               const rhi_pipeline_desc_t& desc)
+    : device_(device),
+      pipeline_(pipeline),
+      layout_(layout),
+      color_format_(desc.color_format),
+      push_constant_size_(desc.push_constant_size),
+      push_constant_stages_(desc.push_constant_stages) {}
+
+VulkanPipeline::~VulkanPipeline() {
+    if (device_ == nullptr) {
+        return;
+    }
+    if (pipeline_ != VK_NULL_HANDLE) {
+        vkDestroyPipeline(device_->vk_device(), pipeline_, nullptr);
+    }
+    if (layout_ != VK_NULL_HANDLE) {
+        vkDestroyPipelineLayout(device_->vk_device(), layout_, nullptr);
+    }
+}
+
+base::Result<std::unique_ptr<BackendPipeline>> VulkanDevice::create_pipeline(
+    const rhi_pipeline_desc_t& desc) {
+    if (!dynamic_rendering_enabled_) {
+        return make_status(RHI_ERR_UNSUPPORTED,
+                           "vulkan: dynamic rendering is not supported by device");
+    }
+    const VkFormat color_format = to_vk_color_format(desc.color_format);
+    if (color_format == VK_FORMAT_UNDEFINED) {
+        return make_status(RHI_ERR_UNSUPPORTED,
+                           "vulkan: unsupported pipeline color_format");
+    }
+
+    auto vertex_module = create_shader_module(device_, desc.vertex_spirv,
+                                              desc.vertex_spirv_size);
+    if (!vertex_module.ok()) {
+        return vertex_module.status();
+    }
+    auto fragment_module = create_shader_module(device_, desc.fragment_spirv,
+                                                desc.fragment_spirv_size);
+    if (!fragment_module.ok()) {
+        vkDestroyShaderModule(device_, vertex_module.value(), nullptr);
+        return fragment_module.status();
+    }
+
+    VkPushConstantRange push_range{};
+    push_range.stageFlags = to_vk_shader_stages(desc.push_constant_stages);
+    push_range.offset = 0;
+    push_range.size = desc.push_constant_size;
+    VkPipelineLayoutCreateInfo layout_info{};
+    layout_info.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+    if (desc.push_constant_size > 0) {
+        layout_info.pushConstantRangeCount = 1;
+        layout_info.pPushConstantRanges = &push_range;
+    }
+    VkPipelineLayout layout = VK_NULL_HANDLE;
+    VkResult result = vkCreatePipelineLayout(device_, &layout_info, nullptr, &layout);
+    if (result != VK_SUCCESS) {
+        vkDestroyShaderModule(device_, vertex_module.value(), nullptr);
+        vkDestroyShaderModule(device_, fragment_module.value(), nullptr);
+        return vk_error("vkCreatePipelineLayout", result);
+    }
+
+    VkVertexInputBindingDescription binding{};
+    binding.binding = 0;
+    binding.stride = desc.vertex_stride;
+    binding.inputRate = VK_VERTEX_INPUT_RATE_VERTEX;
+
+    std::vector<VkVertexInputAttributeDescription> attributes;
+    attributes.reserve(desc.vertex_attribute_count);
+    for (uint32_t i = 0; i < desc.vertex_attribute_count; ++i) {
+        const rhi_vertex_attribute_desc_t& attr = desc.vertex_attributes[i];
+        VkVertexInputAttributeDescription out{};
+        out.location = attr.location;
+        out.binding = 0;
+        out.format = to_vk_vertex_format(attr.format);
+        out.offset = attr.offset;
+        attributes.push_back(out);
+    }
+
+    VkPipelineVertexInputStateCreateInfo vertex_input{};
+    vertex_input.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
+    vertex_input.vertexBindingDescriptionCount = 1;
+    vertex_input.pVertexBindingDescriptions = &binding;
+    vertex_input.vertexAttributeDescriptionCount = static_cast<uint32_t>(attributes.size());
+    vertex_input.pVertexAttributeDescriptions = attributes.empty() ? nullptr : attributes.data();
+
+    VkPipelineInputAssemblyStateCreateInfo input_assembly{};
+    input_assembly.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
+    input_assembly.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+    input_assembly.primitiveRestartEnable = VK_FALSE;
+
+    VkPipelineViewportStateCreateInfo viewport_state{};
+    viewport_state.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO;
+    viewport_state.viewportCount = 1;
+    viewport_state.scissorCount = 1;
+
+    VkPipelineRasterizationStateCreateInfo rasterization{};
+    rasterization.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
+    rasterization.depthClampEnable = VK_FALSE;
+    rasterization.rasterizerDiscardEnable = VK_FALSE;
+    rasterization.polygonMode = VK_POLYGON_MODE_FILL;
+    rasterization.cullMode = to_vk_cull_mode(desc.cull_mode);
+    rasterization.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
+    rasterization.depthBiasEnable = VK_FALSE;
+    rasterization.lineWidth = 1.0f;
+
+    VkPipelineMultisampleStateCreateInfo multisample{};
+    multisample.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
+    multisample.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+    multisample.sampleShadingEnable = VK_FALSE;
+
+    VkPipelineColorBlendAttachmentState blend_attachment{};
+    blend_attachment.blendEnable = VK_FALSE;
+    blend_attachment.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
+                                      VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
+    VkPipelineColorBlendStateCreateInfo color_blend{};
+    color_blend.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
+    color_blend.logicOpEnable = VK_FALSE;
+    color_blend.attachmentCount = 1;
+    color_blend.pAttachments = &blend_attachment;
+
+    const VkDynamicState dynamic_states[] = {VK_DYNAMIC_STATE_VIEWPORT,
+                                             VK_DYNAMIC_STATE_SCISSOR};
+    VkPipelineDynamicStateCreateInfo dynamic_state{};
+    dynamic_state.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO;
+    dynamic_state.dynamicStateCount = 2;
+    dynamic_state.pDynamicStates = dynamic_states;
+
+    VkPipelineShaderStageCreateInfo stages[2]{};
+    stages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
+    stages[0].module = vertex_module.value();
+    stages[0].pName = desc.vertex_entry_point != nullptr ? desc.vertex_entry_point : "main";
+    stages[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
+    stages[1].module = fragment_module.value();
+    stages[1].pName = desc.fragment_entry_point != nullptr ? desc.fragment_entry_point : "main";
+
+    VkPipelineRenderingCreateInfo rendering_info{};
+    rendering_info.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO;
+    rendering_info.colorAttachmentCount = 1;
+    rendering_info.pColorAttachmentFormats = &color_format;
+
+    VkGraphicsPipelineCreateInfo pipeline_info{};
+    pipeline_info.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
+    pipeline_info.pNext = &rendering_info;
+    pipeline_info.stageCount = 2;
+    pipeline_info.pStages = stages;
+    pipeline_info.pVertexInputState = &vertex_input;
+    pipeline_info.pInputAssemblyState = &input_assembly;
+    pipeline_info.pViewportState = &viewport_state;
+    pipeline_info.pRasterizationState = &rasterization;
+    pipeline_info.pMultisampleState = &multisample;
+    pipeline_info.pColorBlendState = &color_blend;
+    pipeline_info.pDynamicState = &dynamic_state;
+    pipeline_info.layout = layout;
+    pipeline_info.renderPass = VK_NULL_HANDLE;
+    pipeline_info.subpass = 0;
+    pipeline_info.basePipelineHandle = VK_NULL_HANDLE;
+    pipeline_info.basePipelineIndex = -1;
+
+    VkPipeline pipeline = VK_NULL_HANDLE;
+    result = vkCreateGraphicsPipelines(device_, VK_NULL_HANDLE, 1, &pipeline_info, nullptr,
+                                       &pipeline);
+    vkDestroyShaderModule(device_, vertex_module.value(), nullptr);
+    vkDestroyShaderModule(device_, fragment_module.value(), nullptr);
+    if (result != VK_SUCCESS) {
+        vkDestroyPipelineLayout(device_, layout, nullptr);
+        return vk_error("vkCreateGraphicsPipelines", result);
+    }
+
+    std::unique_ptr<BackendPipeline> out =
+        std::make_unique<VulkanPipeline>(this, pipeline, layout, desc);
+    return out;
+}
+
+}  // namespace rookie::rhi::vk

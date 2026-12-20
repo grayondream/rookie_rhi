@@ -1,0 +1,3 @@
+[submodule "thirdparty/rookie_base"]
+	path = thirdparty/rookie_base
+	url = https://github.com/grayondream/rookie_base.git
