@@ -264,7 +264,105 @@ extern "C" rhi_pipeline_t rhi_pipeline_create(rhi_device_t device, const rhi_pip
     PipelineSlot& slot = device->pipelines[index];
     slot.live = true;
     slot.impl = std::shared_ptr<BackendPipeline>(std::move(result.value()));
+    slot.is_compute = false;
     slot.color_format = desc->color_format;
+    slot.push_constant_size = desc->push_constant_size;
+    slot.push_constant_stages = desc->push_constant_stages;
+    return make_pipeline_token(device, index, slot.generation);
+}
+
+extern "C" rhi_pipeline_t rhi_compute_pipeline_create(
+    rhi_device_t device, const rhi_compute_pipeline_desc_t* desc) {
+    using namespace rookie::rhi;
+    if (!device_alive(device) || device->impl == nullptr) {
+        set_last_error(RHI_ERR_INVALID_ARGUMENT, "device is null or destroyed");
+        return nullptr;
+    }
+    if (desc == nullptr || desc->struct_size != sizeof(rhi_compute_pipeline_desc_t)) {
+        set_last_error(RHI_ERR_INVALID_ARGUMENT,
+                       "compute pipeline desc is null or struct_size mismatch");
+        return nullptr;
+    }
+    if (desc->compute_shader_path != nullptr && desc->compute_shader_path[0] == '\0') {
+        set_last_error(RHI_ERR_INVALID_ARGUMENT, "compute pipeline shader path is empty");
+        return nullptr;
+    }
+    if (desc->compute_entry_point != nullptr && desc->compute_entry_point[0] == '\0') {
+        set_last_error(RHI_ERR_INVALID_ARGUMENT, "compute pipeline entry point is empty");
+        return nullptr;
+    }
+    if (desc->push_constant_size > RHI_PIPELINE_PUSH_CONSTANT_MAX_SIZE ||
+        (desc->push_constant_size % 4u) != 0u) {
+        set_last_error(RHI_ERR_INVALID_ARGUMENT, "compute pipeline push_constant_size is invalid");
+        return nullptr;
+    }
+    if (desc->push_constant_size == 0 && desc->push_constant_stages != 0u) {
+        set_last_error(RHI_ERR_INVALID_ARGUMENT,
+                       "compute pipeline push_constant_stages set with zero push_constant_size");
+        return nullptr;
+    }
+    if (desc->push_constant_size > 0 &&
+        desc->push_constant_stages != RHI_SHADER_STAGE_COMPUTE) {
+        set_last_error(RHI_ERR_INVALID_ARGUMENT,
+                       "compute pipeline push_constant_stages must be RHI_SHADER_STAGE_COMPUTE");
+        return nullptr;
+    }
+
+    rhi_compute_pipeline_desc_t effective = *desc;
+    std::vector<uint32_t> compiled_compute;
+    if (desc->compute_shader_path != nullptr) {
+        CompiledShader compiled;
+        std::string error;
+        const rhi_status_t status = CompileHlslFromFile(
+            device, desc->compute_shader_path, RHI_SHADER_STAGE_COMPUTE,
+            desc->compute_entry_point, &compiled, &error);
+        if (status != RHI_OK) {
+            set_last_error(status, "compute shader: " + error);
+            return nullptr;
+        }
+        compiled_compute = std::move(compiled.spirv);
+        effective.compute_spirv = compiled_compute.data();
+        effective.compute_spirv_size =
+            static_cast<uint64_t>(compiled_compute.size()) * sizeof(uint32_t);
+        effective.compute_entry_point = desc->compute_entry_point != nullptr
+                                            ? desc->compute_entry_point
+                                            : RHI_SHADER_DEFAULT_COMPUTE_ENTRY;
+    }
+    if (effective.compute_spirv == nullptr) {
+        set_last_error(RHI_ERR_INVALID_ARGUMENT,
+                       "compute pipeline requires compute_spirv/compute_shader_path");
+        return nullptr;
+    }
+    if (effective.compute_spirv_size == 0 ||
+        (effective.compute_spirv_size % 4u) != 0u ||
+        effective.compute_spirv_size > kMaxShaderSizeBytes) {
+        set_last_error(RHI_ERR_INVALID_ARGUMENT, "compute pipeline SPIR-V size is invalid");
+        return nullptr;
+    }
+    auto result = device->impl->create_compute_pipeline(effective);
+    if (!result.ok()) {
+        set_last_error(result.status());
+        return nullptr;
+    }
+    std::lock_guard lock(device->mutex);
+    uint32_t index = 0;
+    bool reused = false;
+    for (uint32_t i = 0; i < device->pipelines.size(); ++i) {
+        if (!device->pipelines[i].live) {
+            index = i;
+            reused = true;
+            break;
+        }
+    }
+    if (!reused) {
+        device->pipelines.push_back(PipelineSlot{});
+        index = static_cast<uint32_t>(device->pipelines.size() - 1);
+    }
+    PipelineSlot& slot = device->pipelines[index];
+    slot.live = true;
+    slot.impl = std::shared_ptr<BackendPipeline>(std::move(result.value()));
+    slot.is_compute = true;
+    slot.color_format = 0;
     slot.push_constant_size = desc->push_constant_size;
     slot.push_constant_stages = desc->push_constant_stages;
     return make_pipeline_token(device, index, slot.generation);
@@ -290,6 +388,7 @@ extern "C" void rhi_pipeline_destroy(rhi_pipeline_t pipeline) {
     pipeline->token.alive = false;
     slot->live = false;
     slot->generation = (slot->generation % 0xFFFFFFFFu) + 1u;
+    slot->is_compute = false;
     slot->color_format = 0;
     slot->push_constant_size = 0;
     slot->push_constant_stages = 0;
@@ -439,12 +538,6 @@ extern "C" void rhi_cmd_bind_pipeline(rhi_cmd_t cmd, rhi_pipeline_t pipeline) {
         }
         return;
     }
-    if (!slot->in_render) {
-        record_command_error(device, slot,
-                             make_status(RHI_ERR_VALIDATION,
-                                         "pipeline must be bound inside an active render target"));
-        return;
-    }
     if (pipeline == nullptr || handle_device_or_null(pipeline) != device) {
         record_command_error(
             device, slot,
@@ -462,11 +555,25 @@ extern "C" void rhi_cmd_bind_pipeline(rhi_cmd_t cmd, rhi_pipeline_t pipeline) {
                         "pipeline is invalid"));
         return;
     }
-    if (pipeline_slot->color_format != slot->render_color_format) {
-        record_command_error(
-            device, slot,
-            make_status(RHI_ERR_VALIDATION,
-                        "pipeline color_format does not match the active render target"));
+    if (slot->in_render) {
+        if (pipeline_slot->is_compute) {
+            record_command_error(device, slot,
+                                 make_status(RHI_ERR_VALIDATION,
+                                             "compute pipeline cannot be bound inside a render pass"));
+            return;
+        }
+        if (pipeline_slot->color_format != slot->render_color_format) {
+            record_command_error(
+                device, slot,
+                make_status(RHI_ERR_VALIDATION,
+                            "pipeline color_format does not match the active render target"));
+            return;
+        }
+    } else if (!pipeline_slot->is_compute) {
+        record_command_error(device, slot,
+                             make_status(RHI_ERR_VALIDATION,
+                                         "graphics pipeline must be bound inside an active render "
+                                         "target"));
         return;
     }
     if (std::find(slot->pipeline_refs.begin(), slot->pipeline_refs.end(), pipeline) ==
@@ -621,12 +728,6 @@ extern "C" void rhi_cmd_push_constants(rhi_cmd_t cmd, uint32_t stage_mask, uint3
         }
         return;
     }
-    if (!slot->in_render) {
-        record_command_error(device, slot,
-                             make_status(RHI_ERR_VALIDATION,
-                                         "push constants require an active render target"));
-        return;
-    }
     if (slot->bound_pipeline == nullptr) {
         record_command_error(device, slot,
                              make_status(RHI_ERR_VALIDATION,
@@ -640,6 +741,20 @@ extern "C" void rhi_cmd_push_constants(rhi_cmd_t cmd, uint32_t stage_mask, uint3
         record_command_error(device, slot,
                              make_status(RHI_ERR_STALE_HANDLE,
                                          "bound pipeline is stale before push_constants"));
+        return;
+    }
+    if (slot->in_render && pipeline_slot->is_compute) {
+        record_command_error(device, slot,
+                             make_status(RHI_ERR_VALIDATION,
+                                         "compute push constants cannot be recorded inside a "
+                                         "render pass"));
+        return;
+    }
+    if (!slot->in_render && !pipeline_slot->is_compute) {
+        record_command_error(device, slot,
+                             make_status(RHI_ERR_VALIDATION,
+                                         "push constants outside a render pass require a compute "
+                                         "pipeline"));
         return;
     }
     if (!valid_push_stage_mask(stage_mask) || data == nullptr || size == 0 ||
@@ -743,6 +858,64 @@ extern "C" void rhi_cmd_draw_indexed(rhi_cmd_t cmd, uint32_t index_count, uint32
     slot->impl->draw_indexed(index_count, instance_count, first_index, vertex_offset,
                              first_instance);
     ++slot->draw_calls;
+}
+
+extern "C" void rhi_cmd_dispatch(rhi_cmd_t cmd, uint32_t group_count_x, uint32_t group_count_y,
+                                 uint32_t group_count_z) {
+    using namespace rookie::rhi;
+    if (cmd == nullptr) {
+        set_last_error(RHI_ERR_INVALID_ARGUMENT, "command list is null");
+        return;
+    }
+    rhi_device* device = handle_device_or_null(cmd);
+    if (device == nullptr) {
+        set_last_error(RHI_ERR_STALE_HANDLE, "command list is stale");
+        return;
+    }
+    std::lock_guard lock(device->mutex);
+    rookie::base::Status error;
+    CommandSlot* slot = require_recording(device, cmd, &error);
+    if (slot == nullptr) {
+        if (!error.ok()) {
+            set_last_error(error);
+        }
+        return;
+    }
+    if (slot->in_render) {
+        record_command_error(device, slot,
+                             make_status(RHI_ERR_VALIDATION,
+                                         "dispatch cannot be recorded inside a render pass"));
+        return;
+    }
+    if (slot->bound_pipeline == nullptr) {
+        record_command_error(device, slot,
+                             make_status(RHI_ERR_VALIDATION,
+                                         "dispatch requires a bound compute pipeline"));
+        return;
+    }
+    PipelineSlot* pipeline_slot = nullptr;
+    if (check_handle(slot->bound_pipeline, device->pipelines, &pipeline_slot) != HandleCheck::kOk) {
+        record_command_error(device, slot,
+                             make_status(RHI_ERR_STALE_HANDLE,
+                                         "bound pipeline is stale before dispatch"));
+        return;
+    }
+    if (!pipeline_slot->is_compute) {
+        record_command_error(device, slot,
+                             make_status(RHI_ERR_VALIDATION,
+                                         "dispatch requires a bound compute pipeline"));
+        return;
+    }
+    if (group_count_x == 0 || group_count_y == 0 || group_count_z == 0) {
+        return;
+    }
+    const rookie::base::Status status =
+        slot->impl->dispatch(group_count_x, group_count_y, group_count_z);
+    if (!status.ok()) {
+        record_command_error(device, slot, status);
+        return;
+    }
+    ++slot->dispatches;
 }
 
 extern "C" void rhi_cmd_copy_texture_to_buffer(rhi_cmd_t cmd, rhi_resource_t texture,

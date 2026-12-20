@@ -63,6 +63,21 @@ typedef struct rhi_pipeline_desc_t {
 } rhi_pipeline_desc_t;
 
 RHI_API rhi_pipeline_t rhi_pipeline_create(rhi_device_t device, const rhi_pipeline_desc_t* desc);
+
+typedef struct rhi_compute_pipeline_desc_t {
+    uint32_t struct_size;
+    const uint32_t* compute_spirv;
+    uint64_t compute_spirv_size;
+    uint32_t push_constant_size;
+    uint32_t push_constant_stages; /* 0 when size == 0; otherwise RHI_SHADER_STAGE_COMPUTE */
+    const char* compute_entry_point; /* raw SPIR-V: NULL => "main"; HLSL path: NULL => CSMain */
+    /* Optional HLSL source path; when set RHI compiles/caches it internally and overrides
+     * compute_spirv. Raw SPIR-V stays supported. */
+    const char* compute_shader_path;
+} rhi_compute_pipeline_desc_t;
+
+RHI_API rhi_pipeline_t rhi_compute_pipeline_create(rhi_device_t device,
+                                                   const rhi_compute_pipeline_desc_t* desc);
 RHI_API void rhi_pipeline_destroy(rhi_pipeline_t pipeline);
 
 typedef struct rhi_render_target_desc_t {
@@ -85,6 +100,8 @@ RHI_API void rhi_cmd_draw(rhi_cmd_t cmd, uint32_t vertex_count, uint32_t instanc
 RHI_API void rhi_cmd_draw_indexed(rhi_cmd_t cmd, uint32_t index_count, uint32_t instance_count,
                                   uint32_t first_index, int32_t vertex_offset,
                                   uint32_t first_instance);
+RHI_API void rhi_cmd_dispatch(rhi_cmd_t cmd, uint32_t group_count_x, uint32_t group_count_y,
+                              uint32_t group_count_z);
 RHI_API void rhi_cmd_copy_texture_to_buffer(rhi_cmd_t cmd, rhi_resource_t texture,
                                             rhi_resource_t buffer, uint64_t buffer_offset);
 

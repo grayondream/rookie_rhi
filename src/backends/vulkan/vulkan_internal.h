@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <memory>
 #include <mutex>
@@ -92,12 +93,23 @@ public:
     uint64_t map_size_{0};
 };
 
+struct VulkanDescriptorBinding {
+    uint32_t binding{0};
+    uint32_t slot{0};
+    VkDescriptorType type{VK_DESCRIPTOR_TYPE_MAX_ENUM};
+};
+
 class VulkanPipeline final : public BackendPipeline {
 public:
     VulkanPipeline(VulkanDevice* device, VkPipeline pipeline, VkPipelineLayout layout,
                    const rhi_pipeline_desc_t& desc);
+    VulkanPipeline(VulkanDevice* device, VkPipeline pipeline, VkPipelineLayout layout,
+                   VkDescriptorSetLayout descriptor_set_layout,
+                   const rhi_compute_pipeline_desc_t& desc,
+                   std::vector<VulkanDescriptorBinding> descriptor_bindings);
     ~VulkanPipeline() override;
 
+    [[nodiscard]] bool is_compute() const override { return is_compute_; }
     [[nodiscard]] uint32_t color_format() const override { return color_format_; }
     [[nodiscard]] uint32_t push_constant_size() const override { return push_constant_size_; }
     [[nodiscard]] uint32_t push_constant_stages() const override {
@@ -105,11 +117,20 @@ public:
     }
     [[nodiscard]] VkPipeline vk_pipeline() const { return pipeline_; }
     [[nodiscard]] VkPipelineLayout vk_layout() const { return layout_; }
+    [[nodiscard]] VkDescriptorSetLayout vk_descriptor_set_layout() const {
+        return descriptor_set_layout_;
+    }
+    [[nodiscard]] const std::vector<VulkanDescriptorBinding>& descriptor_bindings() const {
+        return descriptor_bindings_;
+    }
 
 private:
     VulkanDevice* device_;
     VkPipeline pipeline_{VK_NULL_HANDLE};
     VkPipelineLayout layout_{VK_NULL_HANDLE};
+    VkDescriptorSetLayout descriptor_set_layout_{VK_NULL_HANDLE};
+    std::vector<VulkanDescriptorBinding> descriptor_bindings_;
+    bool is_compute_{false};
     uint32_t color_format_{0};
     uint32_t push_constant_size_{0};
     uint32_t push_constant_stages_{0};
@@ -191,9 +212,9 @@ public:
     void bind_texture(uint32_t slot, BackendResource* resource) override;
     void bind_sampler(uint32_t slot, BackendResource* resource) override;
     void bind_buffer(uint32_t slot, BackendResource* resource) override;
-    void execute_indirect(BackendResource* commands, uint64_t commands_offset,
-                          BackendResource* count, uint64_t count_offset, uint32_t max_count,
-                          uint32_t command_type) override;
+    base::Status execute_indirect(BackendResource* commands, uint64_t commands_offset,
+                                  BackendResource* count, uint64_t count_offset,
+                                  uint32_t max_count, uint32_t command_type) override;
     void write_timestamp(BackendQueryPool* pool, uint32_t index) override;
     void begin_marker(const char* name, uint32_t color) override;
     void end_marker() override;
@@ -210,6 +231,8 @@ public:
               uint32_t first_instance) override;
     void draw_indexed(uint32_t index_count, uint32_t instance_count, uint32_t first_index,
                       int32_t vertex_offset, uint32_t first_instance) override;
+    base::Status dispatch(uint32_t group_count_x, uint32_t group_count_y,
+                          uint32_t group_count_z) override;
     void copy_texture_to_buffer(BackendResource* texture, BackendResource* buffer,
                                 uint64_t buffer_offset) override;
 
@@ -226,6 +249,11 @@ public:
     std::vector<TimelineSignal> signals_{};
 
 private:
+    void clear_binding_state();
+    void reset_descriptor_pools();
+    base::Status materialize_descriptor_set(VulkanPipeline* pipeline,
+                                            VkDescriptorSet* out_set);
+
     VulkanDevice* device_;
     uint32_t queue_type_;
     uint32_t family_index_;
@@ -234,6 +262,10 @@ private:
     bool recording_{false};
     bool in_render_{false};
     VulkanPipeline* current_pipeline_{nullptr};
+    std::array<VulkanResource*, 64> bound_buffers_{};
+    std::array<VulkanResource*, 64> bound_textures_{};
+    std::array<VulkanResource*, 32> bound_samplers_{};
+    std::vector<VkDescriptorPool> descriptor_pools_;
 };
 
 class VulkanDevice final : public BackendDevice {
@@ -279,6 +311,8 @@ public:
     base::Result<std::unique_ptr<BackendQueryPool>> create_query_pool(uint32_t capacity) override;
     base::Result<std::unique_ptr<BackendPipeline>> create_pipeline(
         const rhi_pipeline_desc_t& desc) override;
+    base::Result<std::unique_ptr<BackendPipeline>> create_compute_pipeline(
+        const rhi_compute_pipeline_desc_t& desc) override;
     void wait_idle() override;
 
     [[nodiscard]] VkDevice vk_device() const { return device_; }

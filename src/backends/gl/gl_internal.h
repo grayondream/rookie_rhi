@@ -86,6 +86,9 @@ class GlDevice;
     X(PFNGLGETACTIVEUNIFORMBLOCKIVPROC, p_glGetActiveUniformBlockiv)                                 \
     X(PFNGLGETACTIVEUNIFORMBLOCKNAMEPROC, p_glGetActiveUniformBlockName)                             \
     X(PFNGLBINDBUFFERBASEPROC, p_glBindBufferBase)                                                   \
+    X(PFNGLBINDIMAGETEXTUREPROC, p_glBindImageTexture)                                               \
+    X(PFNGLDISPATCHCOMPUTEPROC, p_glDispatchCompute)                                                 \
+    X(PFNGLDISPATCHCOMPUTEINDIRECTPROC, p_glDispatchComputeIndirect)                                 \
     X(PFNGLDRAWARRAYSINSTANCEDBASEINSTANCEPROC, p_glDrawArraysInstancedBaseInstance)                 \
     X(PFNGLDRAWELEMENTSINSTANCEDBASEVERTEXBASEINSTANCEPROC,                                        \
       p_glDrawElementsInstancedBaseVertexBaseInstance)                                               \
@@ -178,6 +181,9 @@ extern thread_local GlFunctions* g_active_gl;
 #define glGetActiveUniformBlockiv (g_active_gl->p_glGetActiveUniformBlockiv)
 #define glGetActiveUniformBlockName (g_active_gl->p_glGetActiveUniformBlockName)
 #define glBindBufferBase (g_active_gl->p_glBindBufferBase)
+#define glBindImageTexture (g_active_gl->p_glBindImageTexture)
+#define glDispatchCompute (g_active_gl->p_glDispatchCompute)
+#define glDispatchComputeIndirect (g_active_gl->p_glDispatchComputeIndirect)
 #define glDrawArraysInstancedBaseInstance (g_active_gl->p_glDrawArraysInstancedBaseInstance)
 #define glDrawElementsInstancedBaseVertexBaseInstance                                                  \
     (g_active_gl->p_glDrawElementsInstancedBaseVertexBaseInstance)
@@ -304,8 +310,10 @@ public:
 class GlPipeline final : public BackendPipeline {
 public:
     GlPipeline(GlDevice* device, const rhi_pipeline_desc_t& desc);
+    GlPipeline(GlDevice* device, const rhi_compute_pipeline_desc_t& desc);
     ~GlPipeline() override;
 
+    [[nodiscard]] bool is_compute() const override { return is_compute_; }
     [[nodiscard]] uint32_t color_format() const override { return color_format_; }
     [[nodiscard]] uint32_t push_constant_size() const override { return push_constant_size_; }
     [[nodiscard]] uint32_t push_constant_stages() const override {
@@ -317,6 +325,7 @@ public:
     GLuint vao_{0};
     GLuint push_ubo_{0};
     GLint push_block_index_{-1};
+    bool is_compute_{false};
     uint32_t color_format_{0};
     uint32_t push_constant_size_{0};
     uint32_t push_constant_stages_{0};
@@ -324,6 +333,10 @@ public:
     uint32_t cull_mode_{RHI_CULL_NONE};
     std::array<uint8_t, RHI_PIPELINE_PUSH_CONSTANT_MAX_SIZE> push_data_{};
     std::vector<rhi_vertex_attribute_desc_t> attributes_;
+    std::array<int32_t, 64> buffer_bindings_{};
+    std::array<int32_t, 64> sampled_texture_units_{};
+    std::array<int32_t, 64> storage_image_units_{};
+    std::array<std::vector<GLuint>, 32> sampler_texture_units_{};
 };
 
 class GlQueue final : public BackendQueue {
@@ -371,9 +384,9 @@ public:
     void bind_texture(uint32_t slot, BackendResource* resource) override;
     void bind_sampler(uint32_t slot, BackendResource* resource) override;
     void bind_buffer(uint32_t slot, BackendResource* resource) override;
-    void execute_indirect(BackendResource* commands, uint64_t commands_offset,
-                          BackendResource* count, uint64_t count_offset, uint32_t max_count,
-                          uint32_t command_type) override;
+    base::Status execute_indirect(BackendResource* commands, uint64_t commands_offset,
+                                  BackendResource* count, uint64_t count_offset,
+                                  uint32_t max_count, uint32_t command_type) override;
     void write_timestamp(BackendQueryPool* pool, uint32_t index) override;
     void begin_marker(const char* name, uint32_t color) override;
     void end_marker() override;
@@ -390,6 +403,8 @@ public:
               uint32_t first_instance) override;
     void draw_indexed(uint32_t index_count, uint32_t instance_count, uint32_t first_index,
                       int32_t vertex_offset, uint32_t first_instance) override;
+    base::Status dispatch(uint32_t group_count_x, uint32_t group_count_y,
+                          uint32_t group_count_z) override;
     void copy_texture_to_buffer(BackendResource* texture, BackendResource* buffer,
                                 uint64_t buffer_offset) override;
 
@@ -420,6 +435,8 @@ public:
             PushConstants,
             Draw,
             DrawIndexed,
+            Dispatch,
+            DispatchIndirect,
             CopyTextureToBuffer,
         };
         Type type{Type::Barrier};
@@ -501,6 +518,8 @@ public:
     base::Result<std::unique_ptr<BackendQueryPool>> create_query_pool(uint32_t capacity) override;
     base::Result<std::unique_ptr<BackendPipeline>> create_pipeline(
         const rhi_pipeline_desc_t& desc) override;
+    base::Result<std::unique_ptr<BackendPipeline>> create_compute_pipeline(
+        const rhi_compute_pipeline_desc_t& desc) override;
     void wait_idle() override;
 
     [[nodiscard]] GlContext& context() { return context_; }

@@ -162,6 +162,7 @@ struct PipelineSlot {
     bool live{false};
     uint32_t generation{1};
     std::shared_ptr<BackendPipeline> impl;
+    bool is_compute{false};
     uint32_t color_format{0};
     uint32_t push_constant_size{0};
     uint32_t push_constant_stages{0};

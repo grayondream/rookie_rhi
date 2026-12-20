@@ -325,9 +325,14 @@ TEST_F(CommandTest, ExecuteIndirectCapabilitiesAndValidation) {
     rhi_cmd_t cmd = rhi_cmd_create(device, RHI_QUEUE_GRAPHICS);
     ASSERT_NE(cmd, nullptr);
 
+    // Indirect dispatch requires a bound compute pipeline.
+    ASSERT_EQ(rhi_cmd_begin(cmd), RHI_OK);
+    rhi_cmd_execute_indirect(cmd, commands, 16, nullptr, 0, 2, RHI_INDIRECT_COMMAND_DISPATCH);
+    EXPECT_EQ(rhi_cmd_end(cmd), RHI_ERR_VALIDATION);
+    ASSERT_EQ(rhi_cmd_reset(cmd), RHI_OK);
+
     ASSERT_EQ(rhi_cmd_begin(cmd), RHI_OK);
     rhi_cmd_execute_indirect(cmd, commands, 0, nullptr, 0, 4, RHI_INDIRECT_COMMAND_DRAW);
-    rhi_cmd_execute_indirect(cmd, commands, 16, nullptr, 0, 2, RHI_INDIRECT_COMMAND_DISPATCH);
     rhi_cmd_execute_indirect(cmd, commands, 0, nullptr, 0, 0, RHI_INDIRECT_COMMAND_DRAW);
     if ((caps & RHI_INDIRECT_COUNT_NATIVE) != 0u) {
         rhi_cmd_execute_indirect(cmd, commands, 0, count, 0, 4, RHI_INDIRECT_COMMAND_DRAW);

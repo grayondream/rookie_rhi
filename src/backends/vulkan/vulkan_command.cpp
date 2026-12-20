@@ -197,9 +197,187 @@ VulkanCommandList::VulkanCommandList(VulkanDevice* device, uint32_t queue_type,
 }
 
 VulkanCommandList::~VulkanCommandList() {
+    reset_descriptor_pools();
     if (pool_ != VK_NULL_HANDLE && device_ != nullptr) {
         vkDestroyCommandPool(device_->vk_device(), pool_, nullptr);
     }
+}
+
+void VulkanCommandList::clear_binding_state() {
+    bound_buffers_.fill(nullptr);
+    bound_textures_.fill(nullptr);
+    bound_samplers_.fill(nullptr);
+}
+
+void VulkanCommandList::reset_descriptor_pools() {
+    if (device_ == nullptr) {
+        descriptor_pools_.clear();
+        return;
+    }
+    for (VkDescriptorPool pool : descriptor_pools_) {
+        if (pool != VK_NULL_HANDLE) {
+            vkDestroyDescriptorPool(device_->vk_device(), pool, nullptr);
+        }
+    }
+    descriptor_pools_.clear();
+}
+
+base::Status VulkanCommandList::materialize_descriptor_set(VulkanPipeline* pipeline,
+                                                           VkDescriptorSet* out_set) {
+    if (out_set == nullptr) {
+        return make_status(RHI_ERR_INVALID_ARGUMENT, "vulkan: descriptor set output is null");
+    }
+    *out_set = VK_NULL_HANDLE;
+    if (pipeline == nullptr || device_ == nullptr) {
+        return make_status(RHI_ERR_INVALID_ARGUMENT, "vulkan: invalid descriptor pipeline");
+    }
+    const auto& bindings = pipeline->descriptor_bindings();
+    if (bindings.empty()) {
+        return base::Status::success();
+    }
+
+    const VkDescriptorSetLayout set_layout = pipeline->vk_descriptor_set_layout();
+    if (set_layout == VK_NULL_HANDLE) {
+        return make_status(RHI_ERR_BACKEND, "vulkan: compute pipeline has no descriptor layout");
+    }
+
+    std::vector<VkDescriptorPoolSize> sizes;
+    for (const VulkanDescriptorBinding& binding : bindings) {
+        bool found = false;
+        for (VkDescriptorPoolSize& size : sizes) {
+            if (size.type == binding.type) {
+                ++size.descriptorCount;
+                found = true;
+                break;
+            }
+        }
+        if (!found) {
+            sizes.push_back(VkDescriptorPoolSize{binding.type, 1});
+        }
+    }
+
+    VkDescriptorSet set = VK_NULL_HANDLE;
+    VkResult result = VK_ERROR_OUT_OF_POOL_MEMORY;
+    if (!descriptor_pools_.empty()) {
+        VkDescriptorSetAllocateInfo alloc{};
+        alloc.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+        alloc.descriptorPool = descriptor_pools_.back();
+        alloc.descriptorSetCount = 1;
+        alloc.pSetLayouts = &set_layout;
+        result = vkAllocateDescriptorSets(device_->vk_device(), &alloc, &set);
+    }
+    if (set == VK_NULL_HANDLE) {
+        VkDescriptorPoolCreateInfo pool_info{};
+        pool_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+        pool_info.maxSets = 64;
+        std::vector<VkDescriptorPoolSize> pool_sizes = sizes;
+        for (VkDescriptorPoolSize& size : pool_sizes) {
+            size.descriptorCount *= 64;
+        }
+        pool_info.poolSizeCount = static_cast<uint32_t>(pool_sizes.size());
+        pool_info.pPoolSizes = pool_sizes.data();
+        VkDescriptorPool pool = VK_NULL_HANDLE;
+        result = vkCreateDescriptorPool(device_->vk_device(), &pool_info, nullptr, &pool);
+        if (result != VK_SUCCESS) {
+            return vk_error("vkCreateDescriptorPool", result);
+        }
+        descriptor_pools_.push_back(pool);
+        VkDescriptorSetAllocateInfo alloc{};
+        alloc.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+        alloc.descriptorPool = pool;
+        alloc.descriptorSetCount = 1;
+        alloc.pSetLayouts = &set_layout;
+        result = vkAllocateDescriptorSets(device_->vk_device(), &alloc, &set);
+        if (result != VK_SUCCESS) {
+            return vk_error("vkAllocateDescriptorSets", result);
+        }
+    }
+
+    std::vector<VkDescriptorImageInfo> image_infos(bindings.size());
+    std::vector<VkDescriptorBufferInfo> buffer_infos(bindings.size());
+    std::vector<VkWriteDescriptorSet> writes;
+    writes.reserve(bindings.size());
+    for (size_t i = 0; i < bindings.size(); ++i) {
+        const VulkanDescriptorBinding& binding = bindings[i];
+        VkWriteDescriptorSet write{};
+        write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        write.dstSet = set;
+        write.dstBinding = binding.binding;
+        write.descriptorCount = 1;
+        write.descriptorType = binding.type;
+        switch (binding.type) {
+            case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:
+            case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER: {
+                VulkanResource* resource =
+                    binding.slot < bound_buffers_.size() ? bound_buffers_[binding.slot] : nullptr;
+                if (resource == nullptr || resource->vk_buffer() == VK_NULL_HANDLE) {
+                    return make_status(RHI_ERR_VALIDATION,
+                                       "vulkan: compute dispatch buffer binding is not set");
+                }
+                const uint32_t required = binding.type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER
+                                              ? RHI_USAGE_STORAGE
+                                              : RHI_USAGE_UNIFORM;
+                if ((resource->usage() & required) == 0u) {
+                    return make_status(RHI_ERR_VALIDATION,
+                                       "vulkan: compute dispatch buffer usage is invalid");
+                }
+                buffer_infos[i].buffer = resource->vk_buffer();
+                buffer_infos[i].offset = 0;
+                buffer_infos[i].range = VK_WHOLE_SIZE;
+                write.pBufferInfo = &buffer_infos[i];
+                writes.push_back(write);
+                break;
+            }
+            case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:
+            case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE: {
+                VulkanResource* resource =
+                    binding.slot < bound_textures_.size() ? bound_textures_[binding.slot] : nullptr;
+                if (resource == nullptr || resource->vk_image_view() == VK_NULL_HANDLE) {
+                    return make_status(RHI_ERR_VALIDATION,
+                                       "vulkan: compute dispatch image binding is not set");
+                }
+                const uint32_t required = binding.type == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE
+                                              ? RHI_USAGE_SAMPLED
+                                              : RHI_USAGE_STORAGE;
+                if ((resource->usage() & required) == 0u) {
+                    return make_status(RHI_ERR_VALIDATION,
+                                       "vulkan: compute dispatch image usage is invalid");
+                }
+                image_infos[i].sampler = VK_NULL_HANDLE;
+                image_infos[i].imageView = resource->vk_image_view();
+                image_infos[i].imageLayout =
+                    binding.type == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE
+                        ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+                        : VK_IMAGE_LAYOUT_GENERAL;
+                write.pImageInfo = &image_infos[i];
+                writes.push_back(write);
+                break;
+            }
+            case VK_DESCRIPTOR_TYPE_SAMPLER: {
+                VulkanResource* resource =
+                    binding.slot < bound_samplers_.size() ? bound_samplers_[binding.slot] : nullptr;
+                if (resource == nullptr || resource->vk_sampler() == VK_NULL_HANDLE) {
+                    return make_status(RHI_ERR_VALIDATION,
+                                       "vulkan: compute dispatch sampler binding is not set");
+                }
+                image_infos[i].sampler = resource->vk_sampler();
+                image_infos[i].imageView = VK_NULL_HANDLE;
+                image_infos[i].imageLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+                write.pImageInfo = &image_infos[i];
+                writes.push_back(write);
+                break;
+            }
+            default:
+                return make_status(RHI_ERR_UNSUPPORTED,
+                                   "vulkan: unsupported compute descriptor type");
+        }
+    }
+    if (!writes.empty()) {
+        vkUpdateDescriptorSets(device_->vk_device(), static_cast<uint32_t>(writes.size()),
+                               writes.data(), 0, nullptr);
+    }
+    *out_set = set;
+    return base::Status::success();
 }
 
 base::Status VulkanCommandList::begin() {
@@ -214,6 +392,8 @@ base::Status VulkanCommandList::begin() {
     signals_.clear();
     in_render_ = false;
     current_pipeline_ = nullptr;
+    clear_binding_state();
+    reset_descriptor_pools();
     VkCommandBufferBeginInfo begin_info{};
     begin_info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
     begin_info.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
@@ -250,6 +430,8 @@ base::Status VulkanCommandList::reset() {
     recording_ = false;
     in_render_ = false;
     current_pipeline_ = nullptr;
+    clear_binding_state();
+    reset_descriptor_pools();
     return base::Status::success();
 }
 
@@ -331,17 +513,58 @@ void VulkanCommandList::set_bindless_indices(BackendResource* /*index_buffer*/, 
     // Pipeline binding commands are not part of ABI v0.1; slot validation stays in the core.
 }
 
-void VulkanCommandList::bind_texture(uint32_t /*slot*/, BackendResource* /*resource*/) {}
+void VulkanCommandList::bind_texture(uint32_t slot, BackendResource* resource) {
+    if (slot < bound_textures_.size()) {
+        bound_textures_[slot] = static_cast<VulkanResource*>(resource);
+    }
+}
 
-void VulkanCommandList::bind_sampler(uint32_t /*slot*/, BackendResource* /*resource*/) {}
+void VulkanCommandList::bind_sampler(uint32_t slot, BackendResource* resource) {
+    if (slot < bound_samplers_.size()) {
+        bound_samplers_[slot] = static_cast<VulkanResource*>(resource);
+    }
+}
 
-void VulkanCommandList::bind_buffer(uint32_t /*slot*/, BackendResource* /*resource*/) {}
+void VulkanCommandList::bind_buffer(uint32_t slot, BackendResource* resource) {
+    if (slot < bound_buffers_.size()) {
+        bound_buffers_[slot] = static_cast<VulkanResource*>(resource);
+    }
+}
 
-void VulkanCommandList::execute_indirect(BackendResource* /*commands*/, uint64_t /*commands_offset*/,
-                                         BackendResource* /*count*/, uint64_t /*count_offset*/,
-                                         uint32_t /*max_count*/, uint32_t /*command_type*/) {
-    // Drawing/dispatching requires pipeline objects that are not part of ABI v0.1. The core
-    // validates formats/capabilities; commands become active when pipeline support lands.
+base::Status VulkanCommandList::execute_indirect(BackendResource* commands,
+                                                 uint64_t commands_offset,
+                                                 BackendResource* /*count*/,
+                                                 uint64_t /*count_offset*/, uint32_t /*max_count*/,
+                                                 uint32_t command_type) {
+    if (!recording_ || cmd_ == VK_NULL_HANDLE) {
+        return make_status(RHI_ERR_INVALID_ARGUMENT, "vulkan: command buffer is not recording");
+    }
+    if (command_type != RHI_INDIRECT_COMMAND_DISPATCH) {
+        // Graphics indirect drawing is not implemented yet.
+        return base::Status::success();
+    }
+    if (current_pipeline_ == nullptr || !current_pipeline_->is_compute()) {
+        return make_status(RHI_ERR_VALIDATION,
+                           "vulkan: indirect dispatch requires a bound compute pipeline");
+    }
+    auto* command_buffer = static_cast<VulkanResource*>(commands);
+    if (command_buffer == nullptr || command_buffer->vk_buffer() == VK_NULL_HANDLE) {
+        return make_status(RHI_ERR_INVALID_ARGUMENT,
+                           "vulkan: indirect dispatch commands buffer is invalid");
+    }
+    VkDescriptorSet descriptor_set = VK_NULL_HANDLE;
+    const base::Status status = materialize_descriptor_set(current_pipeline_, &descriptor_set);
+    if (!status.ok()) {
+        return status;
+    }
+    if (descriptor_set != VK_NULL_HANDLE) {
+        vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE,
+                                current_pipeline_->vk_layout(), 0, 1, &descriptor_set, 0,
+                                nullptr);
+    }
+    vkCmdDispatchIndirect(cmd_, command_buffer->vk_buffer(),
+                          static_cast<VkDeviceSize>(commands_offset));
+    return base::Status::success();
 }
 
 void VulkanCommandList::write_timestamp(BackendQueryPool* pool, uint32_t index) {
@@ -446,7 +669,9 @@ void VulkanCommandList::bind_pipeline(BackendPipeline* pipeline) {
     }
     auto* vk_pipeline = static_cast<VulkanPipeline*>(pipeline);
     current_pipeline_ = vk_pipeline;
-    vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, vk_pipeline->vk_pipeline());
+    vkCmdBindPipeline(cmd_, vk_pipeline->is_compute() ? VK_PIPELINE_BIND_POINT_COMPUTE
+                                                      : VK_PIPELINE_BIND_POINT_GRAPHICS,
+                      vk_pipeline->vk_pipeline());
 }
 
 void VulkanCommandList::bind_vertex_buffer(BackendResource* buffer, uint64_t offset) {
@@ -495,6 +720,29 @@ void VulkanCommandList::draw_indexed(uint32_t index_count, uint32_t instance_cou
     }
     vkCmdDrawIndexed(cmd_, index_count, instance_count, first_index, vertex_offset,
                      first_instance);
+}
+
+base::Status VulkanCommandList::dispatch(uint32_t group_count_x, uint32_t group_count_y,
+                                         uint32_t group_count_z) {
+    if (!recording_ || cmd_ == VK_NULL_HANDLE) {
+        return make_status(RHI_ERR_INVALID_ARGUMENT, "vulkan: command buffer is not recording");
+    }
+    if (current_pipeline_ == nullptr || !current_pipeline_->is_compute()) {
+        return make_status(RHI_ERR_VALIDATION,
+                           "vulkan: dispatch requires a bound compute pipeline");
+    }
+    VkDescriptorSet descriptor_set = VK_NULL_HANDLE;
+    const base::Status status = materialize_descriptor_set(current_pipeline_, &descriptor_set);
+    if (!status.ok()) {
+        return status;
+    }
+    if (descriptor_set != VK_NULL_HANDLE) {
+        vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE,
+                                current_pipeline_->vk_layout(), 0, 1, &descriptor_set, 0,
+                                nullptr);
+    }
+    vkCmdDispatch(cmd_, group_count_x, group_count_y, group_count_z);
+    return base::Status::success();
 }
 
 void VulkanCommandList::copy_texture_to_buffer(BackendResource* texture, BackendResource* buffer,

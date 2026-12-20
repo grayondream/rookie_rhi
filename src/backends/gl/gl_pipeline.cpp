@@ -3,9 +3,12 @@
 #include <algorithm>
 #include <cstdint>
 #include <string>
+#include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
+#include <spirv_cross/spirv_cross_util.hpp>
 #include <spirv_cross/spirv_glsl.hpp>
 
 #include "rhi_status_bridge.h"
@@ -49,6 +52,8 @@ bool translate_spirv(const uint32_t* words, uint64_t size_bytes, const char* ent
         compiler.set_entry_point(
             entry, stage == GL_VERTEX_SHADER ? spv::ExecutionModelVertex
                                              : spv::ExecutionModelFragment);
+        compiler.build_combined_image_samplers();
+        spirv_cross_util::inherit_combined_sampler_bindings(compiler);
         *out_source = compiler.compile();
         return true;
     } catch (const std::exception& exception) {
@@ -82,9 +87,150 @@ GLuint compile_shader(GLenum stage, const std::string& source, std::string* erro
     return shader;
 }
 
+bool translate_compute_spirv(const uint32_t* words, uint64_t size_bytes, const char* entry_point,
+                             GlPipeline* pipeline, uint32_t max_ssbo_bindings,
+                             uint32_t max_image_units, uint32_t max_texture_units,
+                             std::string* out_source, std::string* error) {
+    if (words == nullptr || size_bytes == 0 || (size_bytes % sizeof(uint32_t)) != 0 ||
+        pipeline == nullptr || error == nullptr) {
+        if (error != nullptr) {
+            *error = "gl: invalid compute SPIR-V input";
+        }
+        return false;
+    }
+    try {
+        const size_t word_count = static_cast<size_t>(size_bytes / sizeof(uint32_t));
+        std::vector<uint32_t> spirv(words, words + word_count);
+        spirv_cross::CompilerGLSL compiler(spirv);
+        spirv_cross::CompilerGLSL::Options options{};
+        options.version = 450;
+        options.es = false;
+        options.vulkan_semantics = false;
+        options.separate_shader_objects = true;
+        options.emit_push_constant_as_uniform_buffer = true;
+        compiler.set_common_options(options);
+        const char* entry = entry_point != nullptr ? entry_point : "main";
+        compiler.set_entry_point(entry, spv::ExecutionModelGLCompute);
+
+        const spirv_cross::ShaderResources resources = compiler.get_shader_resources();
+        if (!resources.uniform_buffers.empty()) {
+            *error = "gl: compute uniform buffers are not supported; use push constants";
+            return false;
+        }
+        if (!resources.atomic_counters.empty() || !resources.acceleration_structures.empty() ||
+            !resources.subpass_inputs.empty() || !resources.shader_record_buffers.empty()) {
+            *error = "gl: compute shader uses unsupported descriptor resources";
+            return false;
+        }
+
+        uint32_t next_ssbo = 0;
+        for (const auto& resource : resources.storage_buffers) {
+            const uint32_t binding =
+                compiler.get_decoration(resource.id, spv::DecorationBinding);
+            if (binding >= 64) {
+                *error = "gl: compute buffer binding is out of range";
+                return false;
+            }
+            if (next_ssbo >= max_ssbo_bindings) {
+                *error = "gl: compute shader exceeds GL_MAX_SHADER_STORAGE_BUFFER_BINDINGS";
+                return false;
+            }
+            pipeline->buffer_bindings_[binding] = static_cast<int32_t>(next_ssbo);
+            compiler.set_decoration(resource.id, spv::DecorationBinding, next_ssbo);
+            ++next_ssbo;
+        }
+
+        uint32_t next_texture = 0;
+        uint32_t next_image = 0;
+        std::unordered_set<uint32_t> seen_images;
+        std::unordered_map<uint32_t, uint32_t> image_unit_by_id;
+        auto add_sampled_image = [&](const spirv_cross::Resource& resource) -> bool {
+            if (!seen_images.insert(resource.id).second) {
+                return true;
+            }
+            const uint32_t binding =
+                compiler.get_decoration(resource.id, spv::DecorationBinding);
+            if (binding >= RHI_BINDING_UAV_BASE) {
+                *error = "gl: sampled texture binding must use SRV slots";
+                return false;
+            }
+            if (next_texture >= max_texture_units) {
+                *error = "gl: compute shader exceeds GL_MAX_COMBINED_TEXTURE_IMAGE_UNITS";
+                return false;
+            }
+            const uint32_t unit = next_texture++;
+            pipeline->sampled_texture_units_[binding] = static_cast<int32_t>(unit);
+            image_unit_by_id[resource.id] = unit;
+            compiler.set_decoration(resource.id, spv::DecorationBinding, unit);
+            return true;
+        };
+        for (const auto& resource : resources.sampled_images) {
+            if (!add_sampled_image(resource)) {
+                return false;
+            }
+        }
+        for (const auto& resource : resources.separate_images) {
+            if (!add_sampled_image(resource)) {
+                return false;
+            }
+        }
+
+        for (const auto& resource : resources.storage_images) {
+            const uint32_t binding =
+                compiler.get_decoration(resource.id, spv::DecorationBinding);
+            if (binding < RHI_BINDING_UAV_BASE ||
+                binding >= RHI_BINDING_UAV_BASE + RHI_BINDING_SLOTS_PER_CLASS) {
+                *error = "gl: storage image binding must use UAV slots";
+                return false;
+            }
+            if (next_image >= max_image_units) {
+                *error = "gl: compute shader exceeds GL_MAX_IMAGE_UNITS";
+                return false;
+            }
+            const uint32_t unit = next_image++;
+            pipeline->storage_image_units_[binding] = static_cast<int32_t>(unit);
+            compiler.set_decoration(resource.id, spv::DecorationBinding, unit);
+        }
+
+        std::unordered_map<uint32_t, uint32_t> sampler_slot_by_id;
+        for (const auto& resource : resources.separate_samplers) {
+            const uint32_t binding =
+                compiler.get_decoration(resource.id, spv::DecorationBinding);
+            const uint32_t slot = binding >= RHI_BINDING_UAV_BASE + RHI_BINDING_SLOTS_PER_CLASS
+                                      ? binding - (RHI_BINDING_UAV_BASE + RHI_BINDING_SLOTS_PER_CLASS)
+                                      : binding;
+            if (slot >= RHI_BINDING_SLOTS_PER_CLASS) {
+                *error = "gl: compute sampler binding is out of range";
+                return false;
+            }
+            sampler_slot_by_id[resource.id] = slot;
+        }
+
+        compiler.build_combined_image_samplers();
+        spirv_cross_util::inherit_combined_sampler_bindings(compiler);
+        for (const auto& combined : compiler.get_combined_image_samplers()) {
+            const auto image_it = image_unit_by_id.find(combined.image_id);
+            const auto sampler_it = sampler_slot_by_id.find(combined.sampler_id);
+            if (image_it != image_unit_by_id.end() &&
+                sampler_it != sampler_slot_by_id.end()) {
+                pipeline->sampler_texture_units_[sampler_it->second].push_back(image_it->second);
+            }
+        }
+        *out_source = compiler.compile();
+        return true;
+    } catch (const std::exception& exception) {
+        *error = std::string("gl: compute SPIR-V to GLSL translation failed: ") +
+                 exception.what();
+        return false;
+    }
+}
+
 }  // namespace
 
 GlPipeline::GlPipeline(GlDevice* device, const rhi_pipeline_desc_t& desc) : device_(device) {
+    buffer_bindings_.fill(-1);
+    sampled_texture_units_.fill(-1);
+    storage_image_units_.fill(-1);
     color_format_ = desc.color_format;
     push_constant_size_ = desc.push_constant_size;
     push_constant_stages_ = desc.push_constant_stages;
@@ -94,6 +240,17 @@ GlPipeline::GlPipeline(GlDevice* device, const rhi_pipeline_desc_t& desc) : devi
         attributes_.assign(desc.vertex_attributes,
                            desc.vertex_attributes + desc.vertex_attribute_count);
     }
+}
+
+GlPipeline::GlPipeline(GlDevice* device, const rhi_compute_pipeline_desc_t& desc)
+    : device_(device) {
+    buffer_bindings_.fill(-1);
+    sampled_texture_units_.fill(-1);
+    storage_image_units_.fill(-1);
+    is_compute_ = true;
+    color_format_ = 0;
+    push_constant_size_ = desc.push_constant_size;
+    push_constant_stages_ = desc.push_constant_stages;
 }
 
 GlPipeline::~GlPipeline() {
@@ -215,6 +372,86 @@ base::Result<std::unique_ptr<BackendPipeline>> GlDevice::create_pipeline(
         glBindBuffer(GL_UNIFORM_BUFFER, 0);
     }
     base::Status status = gl_error_status("gl pipeline setup");
+    if (!status.ok()) {
+        return status;
+    }
+    std::unique_ptr<BackendPipeline> out = std::move(pipeline);
+    return out;
+}
+
+base::Result<std::unique_ptr<BackendPipeline>> GlDevice::create_compute_pipeline(
+    const rhi_compute_pipeline_desc_t& desc) {
+    GlContextScope scope(&context_);
+    if (!scope.ok()) {
+        return make_status(RHI_ERR_BACKEND, "gl: failed to make context current");
+    }
+    GLint max_ssbo = 0;
+    GLint max_images = 0;
+    GLint max_textures = 0;
+    glGetIntegerv(GL_MAX_SHADER_STORAGE_BUFFER_BINDINGS, &max_ssbo);
+    glGetIntegerv(GL_MAX_IMAGE_UNITS, &max_images);
+    glGetIntegerv(GL_MAX_COMBINED_TEXTURE_IMAGE_UNITS, &max_textures);
+    if (max_ssbo <= 0 || max_images <= 0 || max_textures <= 0) {
+        return make_status(RHI_ERR_UNSUPPORTED, "gl: compute limits are unavailable");
+    }
+
+    auto pipeline = std::make_unique<GlPipeline>(this, desc);
+    std::string compute_glsl;
+    std::string error;
+    if (!translate_compute_spirv(desc.compute_spirv, desc.compute_spirv_size,
+                                 desc.compute_entry_point, pipeline.get(),
+                                 static_cast<uint32_t>(max_ssbo),
+                                 static_cast<uint32_t>(max_images),
+                                 static_cast<uint32_t>(max_textures), &compute_glsl, &error)) {
+        return make_status(RHI_ERR_VALIDATION, error);
+    }
+    GLuint shader = compile_shader(GL_COMPUTE_SHADER, compute_glsl, &error);
+    if (shader == 0) {
+        return make_status(RHI_ERR_VALIDATION, error);
+    }
+    GLuint program = glCreateProgram();
+    if (program == 0) {
+        glDeleteShader(shader);
+        return make_status(RHI_ERR_BACKEND, "gl: glCreateProgram failed");
+    }
+    glAttachShader(program, shader);
+    glLinkProgram(program);
+    glDeleteShader(shader);
+    GLint linked = 0;
+    glGetProgramiv(program, GL_LINK_STATUS, &linked);
+    if (linked != GL_TRUE) {
+        GLint log_length = 0;
+        glGetProgramiv(program, GL_INFO_LOG_LENGTH, &log_length);
+        std::string log(static_cast<size_t>(std::max<GLint>(log_length, 1)), '\0');
+        GLsizei written = 0;
+        glGetProgramInfoLog(program, static_cast<GLsizei>(log.size()), &written, log.data());
+        log.resize(static_cast<size_t>(std::max<GLsizei>(written, 0)));
+        glDeleteProgram(program);
+        return make_status(RHI_ERR_VALIDATION, "gl: compute program link failed: " + log);
+    }
+    pipeline->program_ = program;
+
+    if (desc.push_constant_size > 0) {
+        GLint block_count = 0;
+        glGetProgramiv(program, GL_ACTIVE_UNIFORM_BLOCKS, &block_count);
+        if (block_count <= 0) {
+            return make_status(RHI_ERR_VALIDATION,
+                               "gl: compute push constant uniform block not found");
+        }
+        GLint chosen_block = 0;
+        pipeline->push_block_index_ = chosen_block;
+        glUniformBlockBinding(program, static_cast<GLuint>(chosen_block), 0);
+        glGenBuffers(1, &pipeline->push_ubo_);
+        if (pipeline->push_ubo_ == 0) {
+            return make_status(RHI_ERR_BACKEND, "gl: failed to allocate push constant UBO");
+        }
+        glBindBuffer(GL_UNIFORM_BUFFER, pipeline->push_ubo_);
+        glBufferData(GL_UNIFORM_BUFFER,
+                     static_cast<GLsizeiptr>(std::max<uint32_t>(desc.push_constant_size, 16u)),
+                     nullptr, GL_DYNAMIC_DRAW);
+        glBindBuffer(GL_UNIFORM_BUFFER, 0);
+    }
+    base::Status status = gl_error_status("gl compute pipeline setup");
     if (!status.ok()) {
         return status;
     }

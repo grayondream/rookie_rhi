@@ -81,6 +81,7 @@ public:
 class BackendPipeline {
 public:
     virtual ~BackendPipeline() = default;
+    [[nodiscard]] virtual bool is_compute() const = 0;
     [[nodiscard]] virtual uint32_t color_format() const = 0;
     [[nodiscard]] virtual uint32_t push_constant_size() const = 0;
     [[nodiscard]] virtual uint32_t push_constant_stages() const = 0;
@@ -130,9 +131,9 @@ public:
     virtual void bind_texture(uint32_t slot, BackendResource* resource) = 0;
     virtual void bind_sampler(uint32_t slot, BackendResource* resource) = 0;
     virtual void bind_buffer(uint32_t slot, BackendResource* resource) = 0;
-    virtual void execute_indirect(BackendResource* commands, uint64_t commands_offset,
-                                  BackendResource* count, uint64_t count_offset,
-                                  uint32_t max_count, uint32_t command_type) = 0;
+    virtual base::Status execute_indirect(BackendResource* commands, uint64_t commands_offset,
+                                          BackendResource* count, uint64_t count_offset,
+                                          uint32_t max_count, uint32_t command_type) = 0;
     virtual void write_timestamp(BackendQueryPool* pool, uint32_t index) = 0;
     virtual void begin_marker(const char* name, uint32_t color) = 0;
     virtual void end_marker() = 0;
@@ -150,6 +151,8 @@ public:
                       uint32_t first_instance) = 0;
     virtual void draw_indexed(uint32_t index_count, uint32_t instance_count, uint32_t first_index,
                               int32_t vertex_offset, uint32_t first_instance) = 0;
+    virtual base::Status dispatch(uint32_t group_count_x, uint32_t group_count_y,
+                                  uint32_t group_count_z) = 0;
     virtual void copy_texture_to_buffer(BackendResource* texture, BackendResource* buffer,
                                         uint64_t buffer_offset) = 0;
 };
@@ -193,6 +196,8 @@ public:
     virtual base::Result<std::unique_ptr<BackendQueryPool>> create_query_pool(uint32_t capacity) = 0;
     virtual base::Result<std::unique_ptr<BackendPipeline>> create_pipeline(
         const rhi_pipeline_desc_t& desc) = 0;
+    virtual base::Result<std::unique_ptr<BackendPipeline>> create_compute_pipeline(
+        const rhi_compute_pipeline_desc_t& desc) = 0;
     virtual void wait_idle() = 0;
 };
 

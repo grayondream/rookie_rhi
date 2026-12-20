@@ -79,6 +79,73 @@ base::Status check_gl_error(const char* call) {
                        std::string("gl: ") + call + " failed (" + gl_error_name(error) + ")");
 }
 
+base::Status apply_compute_bindings(GlPipeline* pipeline,
+                                    const std::array<GlResource*, 64>& textures,
+                                    const std::array<GlResource*, 32>& samplers,
+                                    const std::array<GlResource*, 64>& buffers) {
+    if (pipeline == nullptr || !pipeline->is_compute()) {
+        return make_status(RHI_ERR_VALIDATION, "gl: dispatch requires a compute pipeline");
+    }
+    for (uint32_t slot = 0; slot < 64; ++slot) {
+        const int32_t unit = pipeline->sampled_texture_units_[slot];
+        if (unit >= 0) {
+            GlResource* texture = textures[slot];
+            if (texture == nullptr || texture->texture_ == 0) {
+                return make_status(RHI_ERR_VALIDATION,
+                                   "gl: compute sampled texture binding is not set");
+            }
+            if ((texture->usage_ & RHI_USAGE_SAMPLED) == 0u) {
+                return make_status(RHI_ERR_VALIDATION,
+                                   "gl: compute sampled texture usage is invalid");
+            }
+            glActiveTexture(GL_TEXTURE0 + static_cast<GLenum>(unit));
+            glBindTexture(texture->target_, texture->texture_);
+        }
+        const int32_t image_unit = pipeline->storage_image_units_[slot];
+        if (image_unit >= 0) {
+            GlResource* texture = textures[slot];
+            if (texture == nullptr || texture->texture_ == 0) {
+                return make_status(RHI_ERR_VALIDATION,
+                                   "gl: compute storage image binding is not set");
+            }
+            if ((texture->usage_ & RHI_USAGE_STORAGE) == 0u) {
+                return make_status(RHI_ERR_VALIDATION,
+                                   "gl: compute storage image usage is invalid");
+            }
+            glBindImageTexture(static_cast<GLuint>(image_unit), texture->texture_, 0, GL_FALSE, 0,
+                               GL_READ_WRITE, texture->gl_internal_format_);
+        }
+        const int32_t binding = pipeline->buffer_bindings_[slot];
+        if (binding >= 0) {
+            GlResource* buffer = buffers[slot];
+            if (buffer == nullptr || buffer->buffer_ == 0) {
+                return make_status(RHI_ERR_VALIDATION,
+                                   "gl: compute storage buffer binding is not set");
+            }
+            if ((buffer->usage_ & RHI_USAGE_STORAGE) == 0u) {
+                return make_status(RHI_ERR_VALIDATION,
+                                   "gl: compute storage buffer usage is invalid");
+            }
+            glBindBufferBase(GL_SHADER_STORAGE_BUFFER, static_cast<GLuint>(binding),
+                             buffer->buffer_);
+        }
+    }
+    for (uint32_t slot = 0; slot < 32; ++slot) {
+        if (pipeline->sampler_texture_units_[slot].empty()) {
+            continue;
+        }
+        GlResource* sampler = samplers[slot];
+        if (sampler == nullptr || sampler->sampler_ == 0) {
+            return make_status(RHI_ERR_VALIDATION,
+                               "gl: compute sampler binding is not set");
+        }
+        for (GLuint unit : pipeline->sampler_texture_units_[slot]) {
+            glBindSampler(unit, sampler->sampler_);
+        }
+    }
+    return base::Status::success();
+}
+
 }  // namespace
 
 GlCommandList::GlCommandList(GlDevice* device, uint32_t queue_type)
@@ -168,9 +235,25 @@ void GlCommandList::bind_buffer(uint32_t slot, BackendResource* resource) {
     commands_.push_back(std::move(command));
 }
 
-void GlCommandList::execute_indirect(BackendResource* /*commands*/, uint64_t /*commands_offset*/,
-                                     BackendResource* /*count*/, uint64_t /*count_offset*/,
-                                     uint32_t /*max_count*/, uint32_t /*command_type*/) {}
+base::Status GlCommandList::execute_indirect(BackendResource* commands, uint64_t commands_offset,
+                                             BackendResource* /*count*/, uint64_t /*count_offset*/,
+                                             uint32_t /*max_count*/, uint32_t command_type) {
+    if (!recording_) {
+        return make_status(RHI_ERR_INVALID_ARGUMENT, "gl: command list is not recording");
+    }
+    if (command_type != RHI_INDIRECT_COMMAND_DISPATCH) {
+        return base::Status::success();
+    }
+    if (commands == nullptr) {
+        return make_status(RHI_ERR_INVALID_ARGUMENT, "gl: indirect dispatch buffer is null");
+    }
+    Command command{};
+    command.type = Command::Type::DispatchIndirect;
+    command.resource = commands;
+    command.offset = commands_offset;
+    commands_.push_back(std::move(command));
+    return base::Status::success();
+}
 
 void GlCommandList::write_timestamp(BackendQueryPool* pool, uint32_t index) {
     if (!recording_) {
@@ -319,6 +402,20 @@ void GlCommandList::draw_indexed(uint32_t index_count, uint32_t instance_count,
     commands_.push_back(std::move(command));
 }
 
+base::Status GlCommandList::dispatch(uint32_t group_count_x, uint32_t group_count_y,
+                                     uint32_t group_count_z) {
+    if (!recording_) {
+        return make_status(RHI_ERR_INVALID_ARGUMENT, "gl: command list is not recording");
+    }
+    Command command{};
+    command.type = Command::Type::Dispatch;
+    command.a = group_count_x;
+    command.b = group_count_y;
+    command.c = group_count_z;
+    commands_.push_back(std::move(command));
+    return base::Status::success();
+}
+
 void GlCommandList::copy_texture_to_buffer(BackendResource* texture, BackendResource* buffer,
                                            uint64_t buffer_offset) {
     if (!recording_ || texture == nullptr || buffer == nullptr) {
@@ -343,6 +440,9 @@ base::Status replay_gl_command_list(GlDevice* device, GlCommandList* cmd) {
     uint64_t index_offset = 0;
     uint32_t index_type = RHI_INDEX_TYPE_UINT16;
     bool in_render = false;
+    std::array<GlResource*, 64> bound_textures{};
+    std::array<GlResource*, 64> bound_buffers{};
+    std::array<GlResource*, 32> bound_samplers{};
 
     for (const GlCommandList::Command& command : cmd->commands_) {
         switch (command.type) {
@@ -351,23 +451,39 @@ base::Status replay_gl_command_list(GlDevice* device, GlCommandList* cmd) {
                 break;
             case GlCommandList::Command::Type::BindTexture: {
                 auto* texture = static_cast<GlResource*>(command.resource);
-                glActiveTexture(GL_TEXTURE0 + command.a);
-                if (texture != nullptr && texture->texture_ != 0) {
-                    glBindTexture(texture->target_, texture->texture_);
-                } else {
-                    glBindTexture(GL_TEXTURE_2D, 0);
+                if (command.a < bound_textures.size()) {
+                    bound_textures[command.a] = texture;
+                }
+                if (command.a < RHI_BINDING_UAV_BASE) {
+                    glActiveTexture(GL_TEXTURE0 + command.a);
+                    if (texture != nullptr && texture->texture_ != 0) {
+                        glBindTexture(texture->target_, texture->texture_);
+                    } else {
+                        glBindTexture(GL_TEXTURE_2D, 0);
+                    }
                 }
                 break;
             }
             case GlCommandList::Command::Type::BindSampler: {
                 auto* sampler = static_cast<GlResource*>(command.resource);
-                glBindSampler(command.a, sampler != nullptr ? sampler->sampler_ : 0);
+                if (command.a < bound_samplers.size()) {
+                    bound_samplers[command.a] = sampler;
+                }
+                if (current_pipeline == nullptr || !current_pipeline->is_compute()) {
+                    glBindSampler(command.a, sampler != nullptr ? sampler->sampler_ : 0);
+                }
                 break;
             }
             case GlCommandList::Command::Type::BindBuffer: {
                 auto* buffer = static_cast<GlResource*>(command.resource);
-                glBindBufferBase(GL_SHADER_STORAGE_BUFFER, command.a,
-                                 buffer != nullptr ? buffer->buffer_ : 0);
+                if (command.a < bound_buffers.size()) {
+                    bound_buffers[command.a] = buffer;
+                }
+                if (command.a < RHI_BINDING_UAV_BASE && current_pipeline != nullptr &&
+                    !current_pipeline->is_compute()) {
+                    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, command.a,
+                                     buffer != nullptr ? buffer->buffer_ : 0);
+                }
                 break;
             }
             case GlCommandList::Command::Type::WriteTimestamp: {
@@ -504,6 +620,33 @@ base::Status replay_gl_command_list(GlDevice* device, GlCommandList* cmd) {
                         command.d);
                 }
                 break;
+            case GlCommandList::Command::Type::Dispatch: {
+                const base::Status bind_status =
+                    apply_compute_bindings(current_pipeline, bound_textures, bound_samplers,
+                                           bound_buffers);
+                if (!bind_status.ok()) {
+                    return bind_status;
+                }
+                glDispatchCompute(command.a, command.b, command.c);
+                break;
+            }
+            case GlCommandList::Command::Type::DispatchIndirect: {
+                const base::Status bind_status =
+                    apply_compute_bindings(current_pipeline, bound_textures, bound_samplers,
+                                           bound_buffers);
+                if (!bind_status.ok()) {
+                    return bind_status;
+                }
+                auto* commands = static_cast<GlResource*>(command.resource);
+                if (commands == nullptr || commands->buffer_ == 0) {
+                    return make_status(RHI_ERR_VALIDATION,
+                                       "gl: indirect dispatch commands buffer is invalid");
+                }
+                glBindBuffer(GL_DISPATCH_INDIRECT_BUFFER, commands->buffer_);
+                glDispatchComputeIndirect(static_cast<GLintptr>(command.offset));
+                glBindBuffer(GL_DISPATCH_INDIRECT_BUFFER, 0);
+                break;
+            }
             case GlCommandList::Command::Type::CopyTextureToBuffer: {
                 if (in_render) {
                     break;

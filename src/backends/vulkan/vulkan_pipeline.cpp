@@ -1,8 +1,12 @@
 #include "backends/vulkan/vulkan_internal.h"
 
+#include <algorithm>
 #include <string>
+#include <unordered_set>
 #include <utility>
 #include <vector>
+
+#include <spirv_cross/spirv_cross.hpp>
 
 #include "rhi_status_bridge.h"
 
@@ -116,6 +120,111 @@ base::Result<VkShaderModule> create_shader_module(VkDevice device, const uint32_
     return module;
 }
 
+base::Status collect_compute_bindings(const uint32_t* words, uint64_t size_bytes,
+                                      const char* entry_point,
+                                      std::vector<VulkanDescriptorBinding>* out) {
+    if (words == nullptr || size_bytes == 0 || (size_bytes % sizeof(uint32_t)) != 0 ||
+        out == nullptr) {
+        return make_status(RHI_ERR_INVALID_ARGUMENT, "vulkan: invalid compute SPIR-V input");
+    }
+    out->clear();
+    try {
+        const size_t word_count = static_cast<size_t>(size_bytes / sizeof(uint32_t));
+        std::vector<uint32_t> spirv(words, words + word_count);
+        spirv_cross::Compiler compiler(spirv);
+        const char* entry = entry_point != nullptr ? entry_point : "main";
+        compiler.set_entry_point(entry, spv::ExecutionModelGLCompute);
+        const spirv_cross::ShaderResources resources = compiler.get_shader_resources();
+        if (!resources.uniform_buffers.empty()) {
+            return make_status(
+                RHI_ERR_UNSUPPORTED,
+                "vulkan: compute uniform buffers are not supported; use push constants");
+        }
+        if (!resources.atomic_counters.empty() || !resources.acceleration_structures.empty() ||
+            !resources.subpass_inputs.empty() || !resources.shader_record_buffers.empty()) {
+            return make_status(RHI_ERR_UNSUPPORTED,
+                               "vulkan: compute shader uses unsupported descriptor resources");
+        }
+
+        std::unordered_set<uint32_t> seen_bindings;
+        std::unordered_set<uint32_t> seen_ids;
+        auto add_resource = [&](const spirv_cross::Resource& resource, VkDescriptorType type,
+                                uint32_t sampler_base) -> base::Status {
+            if (!seen_ids.insert(resource.id).second) {
+                return base::Status::success();
+            }
+            const uint32_t binding = compiler.get_decoration(resource.id, spv::DecorationBinding);
+            if (!seen_bindings.insert(binding).second) {
+                return make_status(
+                    RHI_ERR_VALIDATION,
+                    "vulkan: compute shader has colliding descriptor bindings; recompile HLSL "
+                    "through RHI");
+            }
+            uint32_t slot = binding;
+            if (type == VK_DESCRIPTOR_TYPE_SAMPLER) {
+                if (binding >= sampler_base) {
+                    slot = binding - sampler_base;
+                }
+                if (slot >= RHI_BINDING_SLOTS_PER_CLASS) {
+                    return make_status(RHI_ERR_VALIDATION,
+                                       "vulkan: compute sampler binding is out of range");
+                }
+            } else if (slot >= RHI_BINDING_UAV_BASE + RHI_BINDING_SLOTS_PER_CLASS) {
+                return make_status(RHI_ERR_VALIDATION,
+                                   "vulkan: compute resource binding is out of range");
+            }
+            out->push_back(VulkanDescriptorBinding{binding, slot, type});
+            return base::Status::success();
+        };
+
+        constexpr uint32_t kSamplerBase = RHI_BINDING_UAV_BASE + RHI_BINDING_SLOTS_PER_CLASS;
+        for (const auto& resource : resources.storage_buffers) {
+            const base::Status status =
+                add_resource(resource, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, kSamplerBase);
+            if (!status.ok()) {
+                return status;
+            }
+        }
+        for (const auto& resource : resources.sampled_images) {
+            const base::Status status =
+                add_resource(resource, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, kSamplerBase);
+            if (!status.ok()) {
+                return status;
+            }
+        }
+        for (const auto& resource : resources.separate_images) {
+            const base::Status status =
+                add_resource(resource, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, kSamplerBase);
+            if (!status.ok()) {
+                return status;
+            }
+        }
+        for (const auto& resource : resources.storage_images) {
+            const base::Status status =
+                add_resource(resource, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, kSamplerBase);
+            if (!status.ok()) {
+                return status;
+            }
+        }
+        for (const auto& resource : resources.separate_samplers) {
+            const base::Status status =
+                add_resource(resource, VK_DESCRIPTOR_TYPE_SAMPLER, kSamplerBase);
+            if (!status.ok()) {
+                return status;
+            }
+        }
+        std::sort(out->begin(), out->end(),
+                  [](const VulkanDescriptorBinding& a, const VulkanDescriptorBinding& b) {
+                      return a.binding < b.binding;
+                  });
+        return base::Status::success();
+    } catch (const std::exception& exception) {
+        return make_status(RHI_ERR_VALIDATION,
+                           std::string("vulkan: compute shader reflection failed: ") +
+                               exception.what());
+    }
+}
+
 }  // namespace
 
 VulkanPipeline::VulkanPipeline(VulkanDevice* device, VkPipeline pipeline, VkPipelineLayout layout,
@@ -123,7 +232,22 @@ VulkanPipeline::VulkanPipeline(VulkanDevice* device, VkPipeline pipeline, VkPipe
     : device_(device),
       pipeline_(pipeline),
       layout_(layout),
+      is_compute_(false),
       color_format_(desc.color_format),
+      push_constant_size_(desc.push_constant_size),
+      push_constant_stages_(desc.push_constant_stages) {}
+
+VulkanPipeline::VulkanPipeline(VulkanDevice* device, VkPipeline pipeline, VkPipelineLayout layout,
+                               VkDescriptorSetLayout descriptor_set_layout,
+                               const rhi_compute_pipeline_desc_t& desc,
+                               std::vector<VulkanDescriptorBinding> descriptor_bindings)
+    : device_(device),
+      pipeline_(pipeline),
+      layout_(layout),
+      descriptor_set_layout_(descriptor_set_layout),
+      descriptor_bindings_(std::move(descriptor_bindings)),
+      is_compute_(true),
+      color_format_(0),
       push_constant_size_(desc.push_constant_size),
       push_constant_stages_(desc.push_constant_stages) {}
 
@@ -136,6 +260,9 @@ VulkanPipeline::~VulkanPipeline() {
     }
     if (layout_ != VK_NULL_HANDLE) {
         vkDestroyPipelineLayout(device_->vk_device(), layout_, nullptr);
+    }
+    if (descriptor_set_layout_ != VK_NULL_HANDLE) {
+        vkDestroyDescriptorSetLayout(device_->vk_device(), descriptor_set_layout_, nullptr);
     }
 }
 
@@ -292,6 +419,102 @@ base::Result<std::unique_ptr<BackendPipeline>> VulkanDevice::create_pipeline(
 
     std::unique_ptr<BackendPipeline> out =
         std::make_unique<VulkanPipeline>(this, pipeline, layout, desc);
+    return out;
+}
+
+base::Result<std::unique_ptr<BackendPipeline>> VulkanDevice::create_compute_pipeline(
+    const rhi_compute_pipeline_desc_t& desc) {
+    std::vector<VulkanDescriptorBinding> descriptor_bindings;
+    const base::Status reflect_status =
+        collect_compute_bindings(desc.compute_spirv, desc.compute_spirv_size,
+                                 desc.compute_entry_point, &descriptor_bindings);
+    if (!reflect_status.ok()) {
+        return reflect_status;
+    }
+
+    VkDescriptorSetLayout descriptor_set_layout = VK_NULL_HANDLE;
+    if (!descriptor_bindings.empty()) {
+        std::vector<VkDescriptorSetLayoutBinding> layout_bindings;
+        layout_bindings.reserve(descriptor_bindings.size());
+        for (const VulkanDescriptorBinding& binding : descriptor_bindings) {
+            VkDescriptorSetLayoutBinding out{};
+            out.binding = binding.binding;
+            out.descriptorType = binding.type;
+            out.descriptorCount = 1;
+            out.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+            layout_bindings.push_back(out);
+        }
+        VkDescriptorSetLayoutCreateInfo set_layout_info{};
+        set_layout_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+        set_layout_info.bindingCount = static_cast<uint32_t>(layout_bindings.size());
+        set_layout_info.pBindings = layout_bindings.data();
+        const VkResult result = vkCreateDescriptorSetLayout(device_, &set_layout_info, nullptr,
+                                                            &descriptor_set_layout);
+        if (result != VK_SUCCESS) {
+            return vk_error("vkCreateDescriptorSetLayout", result);
+        }
+    }
+
+    auto module_result = create_shader_module(device_, desc.compute_spirv,
+                                              desc.compute_spirv_size);
+    if (!module_result.ok()) {
+        if (descriptor_set_layout != VK_NULL_HANDLE) {
+            vkDestroyDescriptorSetLayout(device_, descriptor_set_layout, nullptr);
+        }
+        return module_result.status();
+    }
+
+    VkPushConstantRange push_range{};
+    push_range.stageFlags = to_vk_shader_stages(desc.push_constant_stages);
+    push_range.offset = 0;
+    push_range.size = desc.push_constant_size;
+    VkPipelineLayoutCreateInfo layout_info{};
+    layout_info.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+    if (descriptor_set_layout != VK_NULL_HANDLE) {
+        layout_info.setLayoutCount = 1;
+        layout_info.pSetLayouts = &descriptor_set_layout;
+    }
+    if (desc.push_constant_size > 0) {
+        layout_info.pushConstantRangeCount = 1;
+        layout_info.pPushConstantRanges = &push_range;
+    }
+    VkPipelineLayout layout = VK_NULL_HANDLE;
+    VkResult result = vkCreatePipelineLayout(device_, &layout_info, nullptr, &layout);
+    if (result != VK_SUCCESS) {
+        vkDestroyShaderModule(device_, module_result.value(), nullptr);
+        if (descriptor_set_layout != VK_NULL_HANDLE) {
+            vkDestroyDescriptorSetLayout(device_, descriptor_set_layout, nullptr);
+        }
+        return vk_error("vkCreatePipelineLayout", result);
+    }
+
+    VkPipelineShaderStageCreateInfo stage{};
+    stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+    stage.module = module_result.value();
+    stage.pName = desc.compute_entry_point != nullptr ? desc.compute_entry_point : "main";
+
+    VkComputePipelineCreateInfo pipeline_info{};
+    pipeline_info.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
+    pipeline_info.stage = stage;
+    pipeline_info.layout = layout;
+    pipeline_info.basePipelineHandle = VK_NULL_HANDLE;
+    pipeline_info.basePipelineIndex = -1;
+
+    VkPipeline pipeline = VK_NULL_HANDLE;
+    result = vkCreateComputePipelines(device_, VK_NULL_HANDLE, 1, &pipeline_info, nullptr,
+                                      &pipeline);
+    vkDestroyShaderModule(device_, module_result.value(), nullptr);
+    if (result != VK_SUCCESS) {
+        vkDestroyPipelineLayout(device_, layout, nullptr);
+        if (descriptor_set_layout != VK_NULL_HANDLE) {
+            vkDestroyDescriptorSetLayout(device_, descriptor_set_layout, nullptr);
+        }
+        return vk_error("vkCreateComputePipelines", result);
+    }
+
+    std::unique_ptr<BackendPipeline> out = std::make_unique<VulkanPipeline>(
+        this, pipeline, layout, descriptor_set_layout, desc, std::move(descriptor_bindings));
     return out;
 }
 

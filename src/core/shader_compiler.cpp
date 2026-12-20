@@ -7,6 +7,7 @@
 #include <cstring>
 #include <filesystem>
 #include <map>
+#include <sstream>
 #include <string>
 #include <utility>
 #include <vector>
@@ -27,8 +28,16 @@ namespace {
 
 constexpr uint64_t kMaxShaderSourceBytes = 16ull * 1024ull * 1024ull;
 constexpr uint32_t kSpirvMagic = 0x07230203u;
-constexpr const char* kCacheMagic = "RRHI_HLSL_CACHE_V1";
-constexpr const char* kDefaultCompileFlags = "-spirv -fspv-target-env=vulkan1.3 -O3";
+constexpr const char* kCacheMagic = "RRHI_HLSL_CACHE_V2";
+// DXC register classes are shifted into disjoint SPIR-V binding ranges used by the RHI
+// non-bindless descriptor model:
+//   b (uniform buffers): [96, 128)
+//   t (sampled images / readonly buffers): [0, 32)
+//   u (storage images / read-write buffers): [32, 64)
+//   s (samplers): [64, 96)
+constexpr const char* kDefaultCompileFlags =
+    "-spirv -fspv-target-env=vulkan1.3 -O3 "
+    "-fvk-b-shift 96 0 -fvk-t-shift 0 0 -fvk-u-shift 32 0 -fvk-s-shift 64 0";
 
 #ifndef RHI_DXC_PACKAGE_VERSION
 #define RHI_DXC_PACKAGE_VERSION "unknown"
@@ -445,9 +454,11 @@ bool compile_hlsl_entry(IDxcCompiler3* compiler, const HlslCompileRequest& reque
     }
 
     std::vector<std::wstring> args;
-    args.push_back(L"-spirv");
-    args.push_back(L"-fspv-target-env=vulkan1.3");
-    args.push_back(L"-O3");
+    std::istringstream flag_stream(request.compile_flags);
+    std::string flag;
+    while (flag_stream >> flag) {
+        args.push_back(widen_ascii(flag));
+    }
     args.push_back(L"-T");
     args.push_back(widen_ascii(request.profile));
     args.push_back(L"-E");

@@ -986,6 +986,12 @@ extern "C" void rhi_cmd_bind_texture(rhi_cmd_t cmd, uint32_t slot_index, rhi_res
                         "bind_texture resource must be a live texture"));
         return;
     }
+    if (slot_index >= RHI_BINDING_UAV_BASE + RHI_BINDING_SLOTS_PER_CLASS) {
+        record_command_error(device, slot,
+                             make_status(RHI_ERR_INVALID_ARGUMENT,
+                                         "bind_texture slot is out of range"));
+        return;
+    }
     slot->impl->bind_texture(slot_index, resource->impl.get());
     ++slot->bindless_binds;
 }
@@ -1023,6 +1029,12 @@ extern "C" void rhi_cmd_bind_sampler(rhi_cmd_t cmd, uint32_t slot_index, rhi_res
             make_status(check == HandleCheck::kStale ? RHI_ERR_STALE_HANDLE
                                                       : RHI_ERR_INVALID_ARGUMENT,
                         "bind_sampler resource must be a live sampler"));
+        return;
+    }
+    if (slot_index >= RHI_BINDING_SLOTS_PER_CLASS) {
+        record_command_error(device, slot,
+                             make_status(RHI_ERR_INVALID_ARGUMENT,
+                                         "bind_sampler slot is out of range"));
         return;
     }
     slot->impl->bind_sampler(slot_index, resource->impl.get());
@@ -1064,6 +1076,12 @@ extern "C" void rhi_cmd_bind_buffer(rhi_cmd_t cmd, uint32_t slot_index, rhi_reso
                         "bind_buffer resource must be a live buffer"));
         return;
     }
+    if (slot_index >= RHI_BINDING_UAV_BASE + RHI_BINDING_SLOTS_PER_CLASS) {
+        record_command_error(device, slot,
+                             make_status(RHI_ERR_INVALID_ARGUMENT,
+                                         "bind_buffer slot is out of range"));
+        return;
+    }
     slot->impl->bind_buffer(slot_index, resource->impl.get());
     ++slot->bindless_binds;
 }
@@ -1098,6 +1116,37 @@ extern "C" void rhi_cmd_execute_indirect(rhi_cmd_t cmd, rhi_resource_t commands_
             device, slot,
             make_status(RHI_ERR_INVALID_ARGUMENT, "unknown indirect command_type"));
         return;
+    }
+    if (command_type == RHI_INDIRECT_COMMAND_DISPATCH) {
+        if (slot->in_render) {
+            record_command_error(device, slot,
+                                 make_status(RHI_ERR_VALIDATION,
+                                             "indirect dispatch cannot be recorded inside a render "
+                                             "pass"));
+            return;
+        }
+        if (slot->bound_pipeline == nullptr) {
+            record_command_error(device, slot,
+                                 make_status(RHI_ERR_VALIDATION,
+                                             "indirect dispatch requires a bound compute pipeline"));
+            return;
+        }
+        PipelineSlot* pipeline_slot = nullptr;
+        if (check_handle(slot->bound_pipeline, device->pipelines, &pipeline_slot) !=
+                HandleCheck::kOk ||
+            !pipeline_slot->is_compute) {
+            record_command_error(device, slot,
+                                 make_status(RHI_ERR_VALIDATION,
+                                             "indirect dispatch requires a bound compute pipeline"));
+            return;
+        }
+        if (count_buffer != nullptr) {
+            record_command_error(
+                device, slot,
+                make_status(RHI_ERR_UNSUPPORTED,
+                            "indirect dispatch count_buffer is not supported"));
+            return;
+        }
     }
     const uint32_t required_cap =
         command_type == RHI_INDIRECT_COMMAND_DRAW ? RHI_INDIRECT_DRAW : RHI_INDIRECT_DISPATCH;
@@ -1195,9 +1244,14 @@ extern "C" void rhi_cmd_execute_indirect(rhi_cmd_t cmd, rhi_resource_t commands_
             return;
         }
     }
-    slot->impl->execute_indirect(commands->impl.get(), commands_offset,
-                                 count != nullptr ? count->impl.get() : nullptr, count_offset,
-                                 max_count, command_type);
+    const rookie::base::Status indirect_status =
+        slot->impl->execute_indirect(commands->impl.get(), commands_offset,
+                                     count != nullptr ? count->impl.get() : nullptr,
+                                     count_offset, max_count, command_type);
+    if (!indirect_status.ok()) {
+        record_command_error(device, slot, indirect_status);
+        return;
+    }
     if (command_type == RHI_INDIRECT_COMMAND_DRAW) {
         slot->draw_calls += max_count;
     } else {
