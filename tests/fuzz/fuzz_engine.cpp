@@ -826,7 +826,7 @@ private:
             rhi_device_get_subgroup_size(device, next_u32(), chance(5) ? nullptr : &out),
             "rhi_device_get_subgroup_size");
         if (status == RHI_OK) {
-            check(out.struct_size == sizeof(out), "subgroup out struct_size changed");
+            check(out.struct_size >= sizeof(out), "subgroup out struct_size changed");
             check(out.min_size >= 1 && out.max_size >= out.min_size,
                   "invalid subgroup size range");
         }
@@ -953,11 +953,11 @@ private:
         rhi_resource_t resource = pick_maybe(resources_);
         const bool stale = resource != nullptr && contains(resources_.stale, resource);
         rhi_resource_info_t* out = chance(5) ? nullptr : &info;
-        const bool valid_struct = out != nullptr && info.struct_size == sizeof(info);
+        const bool valid_struct = out != nullptr && info.struct_size >= sizeof(info);
         const rhi_status_t status =
             call_status(rhi_resource_get_info(resource, out), "rhi_resource_get_info");
         if (status == RHI_OK) {
-            check(info.struct_size == sizeof(info), "resource info struct_size changed");
+            check(info.struct_size >= sizeof(info), "resource info struct_size changed");
             check(is_valid_resource_kind(info.kind), "invalid resource kind");
         }
         if (stale && valid_struct) {
@@ -1102,7 +1102,7 @@ private:
                     chance(3) ? nullptr : device_, &desc, chance(5) ? nullptr : &out),
                 "texture_memory_requirements");
             if (status == RHI_OK) {
-                check(out.struct_size == sizeof(out), "texture req struct_size changed");
+                check(out.struct_size >= sizeof(out), "texture req struct_size changed");
                 check(out.size > 0 && out.alignment > 0, "texture requirements are zero");
                 check(out.memory_type <= RHI_MEMORY_HOST_VISIBLE, "bad requirement memory_type");
             }
@@ -1115,7 +1115,7 @@ private:
                     chance(3) ? nullptr : device_, &desc, chance(5) ? nullptr : &out),
                 "buffer_memory_requirements");
             if (status == RHI_OK) {
-                check(out.struct_size == sizeof(out), "buffer req struct_size changed");
+                check(out.struct_size >= sizeof(out), "buffer req struct_size changed");
                 check(out.size > 0 && out.alignment > 0, "buffer requirements are zero");
             }
         }
@@ -1229,7 +1229,7 @@ private:
                 rhi_video_frame_get_info(frame, chance(5) ? nullptr : &info),
                 "video_frame_get_info");
             if (status == RHI_OK) {
-                check(info.struct_size == sizeof(info), "frame info struct_size changed");
+                check(info.struct_size >= sizeof(info), "frame info struct_size changed");
                 check(info.num_planes >= 1 && info.num_planes <= 3, "frame plane count invalid");
             }
         } else {
@@ -1708,7 +1708,7 @@ private:
         const rhi_status_t status = last_error_status();
         check_status(status, "queue_get_frame_stats");
         if (status == RHI_OK && out != nullptr) {
-            check(stats.struct_size == sizeof(stats), "frame stats struct_size changed");
+            check(stats.struct_size >= sizeof(stats), "frame stats struct_size changed");
             check(stats.frame_index == frame, "frame stats returned wrong frame");
             check(stats.reserved[0] == 0 && stats.reserved[1] == 0, "frame stats reserved not zero");
         }

@@ -153,6 +153,23 @@ base::Status collect_compute_bindings(const uint32_t* words, uint64_t size_bytes
             if (!seen_ids.insert(resource.id).second) {
                 return base::Status::success();
             }
+            const uint32_t set =
+                compiler.get_decoration(resource.id, spv::DecorationDescriptorSet);
+            if (set == kBindlessSetIndex || set == kBindlessIndexSetIndex) {
+                return base::Status::success();
+            }
+            if (set != 0) {
+                return make_status(RHI_ERR_VALIDATION,
+                                   "vulkan: compute shader uses an unsupported descriptor set");
+            }
+            const spirv_cross::SPIRType& resource_type =
+                compiler.get_type(resource.type_id);
+            if (!resource_type.array.empty()) {
+                return make_status(
+                    RHI_ERR_VALIDATION,
+                    "vulkan: direct compute bindings cannot be descriptor arrays; use "
+                    "bindless arrays in register space1");
+            }
             const uint32_t binding = compiler.get_decoration(resource.id, spv::DecorationBinding);
             if (!seen_bindings.insert(binding).second) {
                 return make_status(
@@ -294,8 +311,18 @@ base::Result<std::unique_ptr<BackendPipeline>> VulkanDevice::create_pipeline(
     push_range.stageFlags = to_vk_shader_stages(desc.push_constant_stages);
     push_range.offset = 0;
     push_range.size = desc.push_constant_size;
+    std::vector<VkDescriptorSetLayout> set_layouts;
+    if (bindless_descriptor_set_layout_ != VK_NULL_HANDLE) {
+        set_layouts.push_back(empty_descriptor_set_layout_);
+        set_layouts.push_back(bindless_descriptor_set_layout_);
+        set_layouts.push_back(index_descriptor_set_layout_);
+    }
     VkPipelineLayoutCreateInfo layout_info{};
     layout_info.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+    if (!set_layouts.empty()) {
+        layout_info.setLayoutCount = static_cast<uint32_t>(set_layouts.size());
+        layout_info.pSetLayouts = set_layouts.data();
+    }
     if (desc.push_constant_size > 0) {
         layout_info.pushConstantRangeCount = 1;
         layout_info.pPushConstantRanges = &push_range;
@@ -468,11 +495,21 @@ base::Result<std::unique_ptr<BackendPipeline>> VulkanDevice::create_compute_pipe
     push_range.stageFlags = to_vk_shader_stages(desc.push_constant_stages);
     push_range.offset = 0;
     push_range.size = desc.push_constant_size;
+    std::vector<VkDescriptorSetLayout> set_layouts;
+    if (bindless_descriptor_set_layout_ != VK_NULL_HANDLE) {
+        set_layouts.push_back(descriptor_set_layout != VK_NULL_HANDLE
+                                  ? descriptor_set_layout
+                                  : empty_descriptor_set_layout_);
+        set_layouts.push_back(bindless_descriptor_set_layout_);
+        set_layouts.push_back(index_descriptor_set_layout_);
+    } else if (descriptor_set_layout != VK_NULL_HANDLE) {
+        set_layouts.push_back(descriptor_set_layout);
+    }
     VkPipelineLayoutCreateInfo layout_info{};
     layout_info.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
-    if (descriptor_set_layout != VK_NULL_HANDLE) {
-        layout_info.setLayoutCount = 1;
-        layout_info.pSetLayouts = &descriptor_set_layout;
+    if (!set_layouts.empty()) {
+        layout_info.setLayoutCount = static_cast<uint32_t>(set_layouts.size());
+        layout_info.pSetLayouts = set_layouts.data();
     }
     if (desc.push_constant_size > 0) {
         layout_info.pushConstantRangeCount = 1;

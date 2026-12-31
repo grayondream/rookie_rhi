@@ -273,10 +273,11 @@ void VulkanResource::unmap() {
     map_size_ = 0;
 }
 
-base::Status VulkanResource::bindless_write(uint32_t /*slot*/, uint32_t /*kind*/) {
-    // Descriptor writes are attached to pipeline binding in future pipeline support; the logical
-    // slot allocation is tracked by the core layer.
-    return base::Status::success();
+base::Status VulkanResource::bindless_write(uint32_t slot, uint32_t kind) {
+    if (device_ == nullptr) {
+        return make_status(RHI_ERR_INVALID_ARGUMENT, "vulkan: resource has no device");
+    }
+    return device_->write_bindless_descriptor(slot, kind, this);
 }
 
 base::Status VulkanResource::export_external(uint32_t handle_type,

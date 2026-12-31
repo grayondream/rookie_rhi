@@ -19,8 +19,26 @@ struct HandleToken {
     rhi_device* device{nullptr};
     uint32_t index{0};
     uint32_t generation{0};
-    bool alive{false};
+    std::atomic<bool> alive{false};
     uint64_t magic{0};
+
+    HandleToken() = default;
+    HandleToken(const HandleToken& other)
+        : device(other.device),
+          index(other.index),
+          generation(other.generation),
+          alive(other.alive.load(std::memory_order_relaxed)),
+          magic(other.magic) {}
+    HandleToken& operator=(const HandleToken& other) {
+        if (this != &other) {
+            device = other.device;
+            index = other.index;
+            generation = other.generation;
+            alive.store(other.alive.load(std::memory_order_relaxed), std::memory_order_relaxed);
+            magic = other.magic;
+        }
+        return *this;
+    }
 };
 
 struct rhi_resource {
@@ -70,6 +88,7 @@ constexpr uint64_t kMagicShader = 0x5248495348445231ull;
 struct ResourceSlot {
     bool live{false};
     uint32_t generation{1};
+    rhi_resource_t handle{nullptr};
     std::shared_ptr<BackendResource> impl;
     uint32_t kind{RHI_RESOURCE_UNKNOWN};
     uint64_t size_bytes{0};
@@ -112,6 +131,8 @@ struct TimelineSlot {
     bool live{false};
     uint32_t generation{1};
     std::shared_ptr<BackendTimeline> impl;
+    std::atomic<uint32_t> last_queue_index{0xFFFFFFFFu};
+    std::atomic<uint32_t> last_queue_generation{0};
 };
 
 struct FrameStatsEntry {
@@ -125,8 +146,9 @@ struct QueueSlot {
     uint32_t generation{1};
     uint32_t id{0};
     uint32_t queue_type{0};
-    std::unique_ptr<BackendQueue> impl;
+    std::shared_ptr<BackendQueue> impl;
     std::atomic<uint32_t> last_frame_index{0xFFFFFFFFu};
+    std::atomic<uint64_t> pending_wait_ns{0};
     std::mutex stats_mutex;
     std::array<FrameStatsEntry, kFrameStatsRingDepth> stats{};
     uint64_t last_submit_ns{0};
@@ -134,21 +156,26 @@ struct QueueSlot {
 };
 
 struct SegmentState {
-    enum class State { kFree, kRecording, kResolved };
+    enum class State { kFree, kRecording, kSubmitted, kResolved };
     State state{State::kFree};
     uint32_t frame_index{0};
     bool reused{false};
     bool submitted{false};
+    uint32_t used_count{0};
 };
 
 struct QueryPoolSlot {
     bool live{false};
     uint32_t generation{1};
+    rhi_query_pool_t handle{nullptr};
     std::shared_ptr<BackendQueryPool> impl;
     uint32_t capacity{0};
     uint32_t ring_depth{0};
     uint32_t seg_size{0};
     std::vector<SegmentState> segments;
+    std::vector<uint8_t> resolved_flags;
+    uint32_t bound_queue_index{0xFFFFFFFFu};
+    uint32_t bound_queue_generation{0};
     bool has_active{false};
     uint32_t active_segment{0};
     uint32_t active_frame_index{0};
@@ -166,6 +193,20 @@ struct PipelineSlot {
     uint32_t color_format{0};
     uint32_t push_constant_size{0};
     uint32_t push_constant_stages{0};
+};
+
+struct CommandLayoutState {
+    rhi_resource_t handle{nullptr};
+    uint32_t slot_index{0xFFFFFFFFu};
+    uint32_t generation{0};
+    uint32_t base_layout{0};
+    uint32_t current_layout{0};
+};
+
+struct QueryPoolUse {
+    rhi_query_pool_t handle{nullptr};
+    uint32_t pool_index{0xFFFFFFFFu};
+    uint32_t segment_index{0};
 };
 
 struct CommandSlot {
@@ -187,9 +228,16 @@ struct CommandSlot {
     uint32_t bindless_binds{0};
     uint32_t markers{0};
     uint32_t timestamp_writes{0};
-    std::vector<uint32_t> query_pool_indices;
+    std::vector<QueryPoolUse> query_pool_uses;
+    std::vector<rhi_query_pool_t> query_pool_refs;
+    std::vector<std::shared_ptr<BackendQueryPool>> query_pool_keepalive;
     std::vector<rhi_timeline_t> timeline_refs;
+    std::vector<std::shared_ptr<BackendTimeline>> timeline_keepalive;
     std::vector<rhi_pipeline_t> pipeline_refs;
+    std::vector<std::shared_ptr<BackendPipeline>> pipeline_keepalive;
+    std::vector<rhi_resource_t> resource_refs;
+    std::vector<std::shared_ptr<BackendResource>> resource_keepalive;
+    std::vector<CommandLayoutState> layout_states;
     bool in_render{false};
     rhi_pipeline_t bound_pipeline{nullptr};
     uint32_t render_color_format{0};
@@ -224,7 +272,7 @@ struct ShaderSlot {
 
 struct rhi_device {
     uint64_t magic{0};
-    bool alive{false};
+    std::atomic<bool> alive{false};
     std::string name{};
     uint32_t backend{0};
     uint32_t flags{0};
@@ -235,7 +283,7 @@ struct rhi_device {
     std::deque<rhi_resource> resource_tokens;
     std::vector<rookie::rhi::MemorySlot> memories;
     std::deque<rhi_memory> memory_tokens;
-    std::vector<rookie::rhi::TimelineSlot> timelines;
+    std::deque<rookie::rhi::TimelineSlot> timelines;
     std::deque<rhi_timeline> timeline_tokens;
     std::deque<rookie::rhi::QueueSlot> queues;
     std::deque<rhi_queue> queue_tokens;
@@ -254,7 +302,6 @@ struct rhi_device {
     uint32_t bindless_count[5]{};
     uint32_t next_queue_id{1};
     uint32_t next_plane_group{1};
-    std::atomic<uint64_t> pending_wait_ns{0};
     std::vector<rookie::rhi::DeferredRelease> deferred_releases;
     std::vector<std::shared_ptr<rookie::rhi::BackendPipeline>> deferred_pipelines;
     std::mutex mutex;
@@ -265,7 +312,7 @@ namespace rookie::rhi {
 enum class HandleCheck { kOk, kNull, kStale };
 
 inline bool device_alive(rhi_device* device) noexcept {
-    return device != nullptr && device->alive;
+    return device != nullptr && device->alive.load(std::memory_order_acquire);
 }
 
 template <typename Handle>
@@ -304,7 +351,8 @@ HandleCheck check_handle(Handle* handle, Container& slots,
         return HandleCheck::kStale;
     }
     rhi_device* device = handle->token.device;
-    if (!device_alive(device) || !handle->token.alive) {
+    if (!device_alive(device) ||
+        !handle->token.alive.load(std::memory_order_relaxed)) {
         return HandleCheck::kStale;
     }
     if (handle->token.index >= slots.size()) {
@@ -327,7 +375,8 @@ rhi_device* handle_device_or_null(Handle* handle) noexcept {
         return nullptr;
     }
     rhi_device* device = handle->token.device;
-    if (!device_alive(device) || !handle->token.alive) {
+    if (!device_alive(device) ||
+        !handle->token.alive.load(std::memory_order_relaxed)) {
         return nullptr;
     }
     return device;
@@ -340,5 +389,13 @@ uint64_t now_ns();
 void drain_deferred_releases(rhi_device* device);
 void record_command_error(rhi_device* device, CommandSlot* cmd, const base::Status& status);
 void set_last_error_for_check(HandleCheck check, const char* what);
+
+void retain_command_resource(CommandSlot* cmd, rhi_resource_t handle, ResourceSlot& slot);
+void retain_command_timeline(CommandSlot* cmd, rhi_timeline_t handle, TimelineSlot& slot);
+uint32_t command_resource_layout(const CommandSlot* cmd, rhi_resource_t handle,
+                                 const ResourceSlot& slot);
+bool transition_command_layout(rhi_device* device, CommandSlot* cmd, rhi_resource_t handle,
+                               ResourceSlot* slot, uint32_t new_layout, uint32_t* out_old_layout,
+                               base::Status* out_error);
 
 }  // namespace rookie::rhi

@@ -357,4 +357,175 @@ TEST_F(RenderTest, NullHandleSweepIsSafe) {
     EXPECT_EQ(rhi_shader_cache_hit(nullptr), 0u);
 }
 
+TEST_F(RenderTest, LayoutIsCommittedAtSubmitAndConflictingRecordingsAreRejected) {
+    rhi_texture_desc_t tex_desc = make_color_target_desc();
+    rhi_resource_t target = rhi_texture_create(device, &tex_desc);
+    ASSERT_NE(target, nullptr) << last_error_message();
+
+    rhi_cmd_t cmd_a = rhi_cmd_create(device, RHI_QUEUE_GRAPHICS);
+    rhi_cmd_t cmd_b = rhi_cmd_create(device, RHI_QUEUE_GRAPHICS);
+    rhi_queue_t queue = rhi_queue_create(device, RHI_QUEUE_GRAPHICS);
+    rhi_timeline_t tl = rhi_timeline_create(device, 0);
+    ASSERT_NE(cmd_a, nullptr);
+    ASSERT_NE(cmd_b, nullptr);
+    ASSERT_NE(queue, nullptr);
+    ASSERT_NE(tl, nullptr);
+
+    rhi_barrier_desc_t barrier{};
+    barrier.struct_size = sizeof(barrier);
+    barrier.before_stage_mask = RHI_STAGE_TOP_OF_PIPE;
+    barrier.after_stage_mask = RHI_STAGE_COLOR_ATTACHMENT;
+    barrier.after_access_mask = RHI_ACCESS_COLOR_ATTACHMENT_WRITE;
+    barrier.resource = target;
+
+    barrier.layout = RHI_LAYOUT_COLOR_ATTACHMENT;
+    ASSERT_EQ(rhi_cmd_begin(cmd_a), RHI_OK);
+    rhi_cmd_barrier_enhanced(cmd_a, &barrier, 1);
+    ASSERT_EQ(rhi_cmd_end(cmd_a), RHI_OK) << last_error_message();
+
+    barrier.layout = RHI_LAYOUT_TRANSFER_SRC;
+    ASSERT_EQ(rhi_cmd_begin(cmd_b), RHI_OK);
+    rhi_cmd_barrier_enhanced(cmd_b, &barrier, 1);
+    ASSERT_EQ(rhi_cmd_end(cmd_b), RHI_OK) << last_error_message();
+
+    // Recording cmd_b while the texture was still UNDEFINED must not mutate global state.
+    ASSERT_EQ(rhi_queue_submit(queue, cmd_a, tl, 1), RHI_OK) << last_error_message();
+    EXPECT_EQ(rhi_timeline_wait_timeout(tl, 1, 1000000000ull), RHI_OK) << last_error_message();
+    EXPECT_EQ(rhi_cmd_reset(cmd_a), RHI_OK);
+
+    // cmd_b was recorded against the old layout, so submitting it now is rejected.
+    EXPECT_EQ(rhi_queue_submit(queue, cmd_b, tl, 2), RHI_ERR_VALIDATION);
+    EXPECT_EQ(rhi_get_last_error(nullptr, 0), RHI_ERR_VALIDATION);
+    ASSERT_EQ(rhi_cmd_reset(cmd_b), RHI_OK);
+
+    rhi_timeline_destroy(tl);
+    rhi_cmd_destroy(cmd_b);
+    rhi_cmd_destroy(cmd_a);
+    rhi_queue_destroy(queue);
+    rhi_resource_destroy(target);
+}
+
+TEST_F(RenderTest, ResourceDestroyedAfterSubmitStaysAliveUntilCompletion) {
+    rhi_texture_desc_t tex_desc = make_color_target_desc();
+    rhi_resource_t target = rhi_texture_create(device, &tex_desc);
+    ASSERT_NE(target, nullptr) << last_error_message();
+
+    rhi_queue_t queue = rhi_queue_create(device, RHI_QUEUE_GRAPHICS);
+    rhi_timeline_t tl = rhi_timeline_create(device, 0);
+    rhi_cmd_t cmd = rhi_cmd_create(device, RHI_QUEUE_GRAPHICS);
+    ASSERT_NE(queue, nullptr);
+    ASSERT_NE(tl, nullptr);
+    ASSERT_NE(cmd, nullptr);
+
+    rhi_render_target_desc_t target_desc{};
+    target_desc.struct_size = sizeof(target_desc);
+    target_desc.color_texture = target;
+    target_desc.load_op = RHI_LOAD_OP_CLEAR;
+    target_desc.clear_color[3] = 1.0F;
+
+    rhi_barrier_desc_t barrier{};
+    barrier.struct_size = sizeof(barrier);
+    barrier.before_stage_mask = RHI_STAGE_TOP_OF_PIPE;
+    barrier.after_stage_mask = RHI_STAGE_COLOR_ATTACHMENT;
+    barrier.after_access_mask = RHI_ACCESS_COLOR_ATTACHMENT_WRITE;
+    barrier.layout = RHI_LAYOUT_COLOR_ATTACHMENT;
+    barrier.resource = target;
+
+    ASSERT_EQ(rhi_cmd_begin(cmd), RHI_OK);
+    rhi_cmd_barrier_enhanced(cmd, &barrier, 1);
+    rhi_cmd_begin_render(cmd, &target_desc);
+    rhi_cmd_end_render(cmd);
+    ASSERT_EQ(rhi_cmd_end(cmd), RHI_OK) << last_error_message();
+    ASSERT_EQ(rhi_queue_submit(queue, cmd, tl, 1), RHI_OK) << last_error_message();
+
+    // Destroy while the submission is in flight; the command list owns a backend keepalive.
+    rhi_resource_destroy(target);
+    EXPECT_EQ(rhi_timeline_wait_timeout(tl, 1, 1000000000ull), RHI_OK) << last_error_message();
+    EXPECT_EQ(rhi_cmd_reset(cmd), RHI_OK) << last_error_message();
+
+    rhi_cmd_destroy(cmd);
+    rhi_timeline_destroy(tl);
+    rhi_queue_destroy(queue);
+}
+
+TEST_F(RenderTest, VulkanIndirectDrawRecordsAndSubmits) {
+    rhi_pipeline_desc_t pipeline_desc = make_pipeline_desc(vertex_shader, fragment_shader);
+    rhi_pipeline_t pipeline = rhi_pipeline_create(device, &pipeline_desc);
+    ASSERT_NE(pipeline, nullptr) << last_error_message();
+
+    rhi_texture_desc_t tex_desc = make_color_target_desc();
+    rhi_resource_t target = rhi_texture_create(device, &tex_desc);
+    ASSERT_NE(target, nullptr) << last_error_message();
+    rhi_buffer_desc_t vb_desc = make_vertex_buffer_desc();
+    rhi_resource_t vertex_buffer = rhi_buffer_create(device, &vb_desc);
+    ASSERT_NE(vertex_buffer, nullptr) << last_error_message();
+
+    rhi_buffer_desc_t indirect_desc{};
+    indirect_desc.struct_size = sizeof(indirect_desc);
+    indirect_desc.size = sizeof(rhi_indirect_draw_vk_t);
+    indirect_desc.usage = RHI_USAGE_INDIRECT | RHI_USAGE_HOST_MAPPED;
+    indirect_desc.memory_type = RHI_MEMORY_HOST_VISIBLE;
+    rhi_resource_t indirect = rhi_buffer_create(device, &indirect_desc);
+    ASSERT_NE(indirect, nullptr) << last_error_message();
+    void* mapped = nullptr;
+    ASSERT_EQ(rhi_buffer_map(indirect, 0, sizeof(rhi_indirect_draw_vk_t), &mapped), RHI_OK)
+        << last_error_message();
+    auto* draw = static_cast<rhi_indirect_draw_vk_t*>(mapped);
+    draw->vertex_count = 3;
+    draw->instance_count = 1;
+    draw->first_vertex = 0;
+    draw->first_instance = 0;
+    rhi_buffer_unmap(indirect);
+
+    rhi_render_target_desc_t target_desc{};
+    target_desc.struct_size = sizeof(target_desc);
+    target_desc.color_texture = target;
+    target_desc.load_op = RHI_LOAD_OP_CLEAR;
+    target_desc.clear_color[3] = 1.0F;
+
+    rhi_barrier_desc_t barrier{};
+    barrier.struct_size = sizeof(barrier);
+    barrier.before_stage_mask = RHI_STAGE_TOP_OF_PIPE;
+    barrier.after_stage_mask = RHI_STAGE_COLOR_ATTACHMENT;
+    barrier.after_access_mask = RHI_ACCESS_COLOR_ATTACHMENT_WRITE;
+    barrier.layout = RHI_LAYOUT_COLOR_ATTACHMENT;
+    barrier.resource = target;
+
+    rhi_queue_t queue = rhi_queue_create(device, RHI_QUEUE_GRAPHICS);
+    rhi_timeline_t tl = rhi_timeline_create(device, 0);
+    rhi_cmd_t cmd = rhi_cmd_create(device, RHI_QUEUE_GRAPHICS);
+    ASSERT_NE(queue, nullptr);
+    ASSERT_NE(tl, nullptr);
+    ASSERT_NE(cmd, nullptr);
+
+    float constants[12] = {16.0F, 16.0F, 0.0F, 0.0F, 1.0F, 0.5F, 0.25F, 1.0F, 0.3F, 0.0F, 0.0F,
+                           0.0F};
+    ASSERT_EQ(rhi_cmd_begin(cmd), RHI_OK);
+    rhi_cmd_barrier_enhanced(cmd, &barrier, 1);
+    rhi_cmd_begin_render(cmd, &target_desc);
+    rhi_cmd_bind_pipeline(cmd, pipeline);
+    rhi_cmd_bind_vertex_buffer(cmd, vertex_buffer, 0);
+    rhi_cmd_push_constants(cmd, RHI_SHADER_STAGE_VERTEX | RHI_SHADER_STAGE_FRAGMENT, 0,
+                           sizeof(constants), constants);
+    rhi_cmd_execute_indirect(cmd, indirect, 0, nullptr, 0, 1, RHI_INDIRECT_COMMAND_DRAW);
+    rhi_cmd_end_render(cmd);
+    ASSERT_EQ(rhi_cmd_end(cmd), RHI_OK) << last_error_message();
+    ASSERT_EQ(rhi_queue_submit(queue, cmd, tl, 1), RHI_OK) << last_error_message();
+    ASSERT_EQ(rhi_timeline_wait_timeout(tl, 1, 1000000000ull), RHI_OK) << last_error_message();
+
+    rhi_frame_stats_t stats{};
+    stats.struct_size = sizeof(stats);
+    rhi_queue_get_frame_stats(queue, 0, &stats);
+    EXPECT_EQ(stats.draw_calls, 1u);
+    ASSERT_EQ(rhi_cmd_reset(cmd), RHI_OK);
+
+    rhi_cmd_destroy(cmd);
+    rhi_timeline_destroy(tl);
+    rhi_queue_destroy(queue);
+    rhi_resource_destroy(indirect);
+    rhi_resource_destroy(vertex_buffer);
+    rhi_resource_destroy(target);
+    rhi_pipeline_destroy(pipeline);
+}
+
 }  // namespace

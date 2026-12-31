@@ -277,12 +277,15 @@ TEST_F(CommandTest, BindlessIndexAndBindingValidation) {
     rhi_cmd_bind_texture(cmd, 0, texture);
     rhi_cmd_bind_sampler(cmd, 0, sampler);
     rhi_cmd_bind_buffer(cmd, 1, index_buffer);
-    EXPECT_EQ(rhi_cmd_end(cmd), RHI_OK) << last_error_message();
-    EXPECT_EQ(rhi_queue_submit(queue, cmd, tl, 4), RHI_OK);
-    EXPECT_EQ(rhi_timeline_wait_timeout(tl, 4, 1000000000ull), RHI_OK);
+    if (rhi_device_get_bindless_caps(device) == RHI_BINDLESS_NONE) {
+        EXPECT_EQ(rhi_cmd_end(cmd), RHI_ERR_UNSUPPORTED);
+        EXPECT_EQ(rhi_get_last_error(nullptr, 0), RHI_ERR_UNSUPPORTED);
+    } else {
+        EXPECT_EQ(rhi_cmd_end(cmd), RHI_OK) << last_error_message();
+    }
     ASSERT_EQ(rhi_cmd_reset(cmd), RHI_OK);
 
-    // Misaligned index offset.
+    // Misaligned index offset still wins over the capability check.
     ASSERT_EQ(rhi_cmd_begin(cmd), RHI_OK);
     bindless.index_offset = 4;
     rhi_cmd_set_bindless_indices(cmd, &bindless);
@@ -331,21 +334,22 @@ TEST_F(CommandTest, ExecuteIndirectCapabilitiesAndValidation) {
     EXPECT_EQ(rhi_cmd_end(cmd), RHI_ERR_VALIDATION);
     ASSERT_EQ(rhi_cmd_reset(cmd), RHI_OK);
 
+    // Graphics indirect draw must be recorded inside a render pass with a graphics pipeline.
     ASSERT_EQ(rhi_cmd_begin(cmd), RHI_OK);
     rhi_cmd_execute_indirect(cmd, commands, 0, nullptr, 0, 4, RHI_INDIRECT_COMMAND_DRAW);
+    EXPECT_EQ(rhi_cmd_end(cmd), RHI_ERR_VALIDATION);
+    ASSERT_EQ(rhi_cmd_reset(cmd), RHI_OK);
+    ASSERT_EQ(rhi_cmd_begin(cmd), RHI_OK);
     rhi_cmd_execute_indirect(cmd, commands, 0, nullptr, 0, 0, RHI_INDIRECT_COMMAND_DRAW);
-    if ((caps & RHI_INDIRECT_COUNT_NATIVE) != 0u) {
-        rhi_cmd_execute_indirect(cmd, commands, 0, count, 0, 4, RHI_INDIRECT_COMMAND_DRAW);
-    } else {
+    if ((caps & RHI_INDIRECT_COUNT_NATIVE) == 0u) {
         rhi_cmd_execute_indirect(cmd, commands, 0, count, 0, 4, RHI_INDIRECT_COMMAND_DRAW);
         EXPECT_EQ(rhi_cmd_end(cmd), RHI_ERR_UNSUPPORTED);
         ASSERT_EQ(rhi_cmd_reset(cmd), RHI_OK);
-        ASSERT_EQ(rhi_cmd_begin(cmd), RHI_OK);
+    } else {
+        rhi_cmd_execute_indirect(cmd, commands, 0, count, 0, 4, RHI_INDIRECT_COMMAND_DRAW);
+        EXPECT_EQ(rhi_cmd_end(cmd), RHI_ERR_VALIDATION);
+        ASSERT_EQ(rhi_cmd_reset(cmd), RHI_OK);
     }
-    EXPECT_EQ(rhi_cmd_end(cmd), RHI_OK) << last_error_message();
-    EXPECT_EQ(rhi_queue_submit(queue, cmd, tl, 5), RHI_OK);
-    EXPECT_EQ(rhi_timeline_wait_timeout(tl, 5, 1000000000ull), RHI_OK);
-    ASSERT_EQ(rhi_cmd_reset(cmd), RHI_OK);
 
     // Missing INDIRECT usage in debug/validation mode.
     ASSERT_EQ(rhi_cmd_begin(cmd), RHI_OK);

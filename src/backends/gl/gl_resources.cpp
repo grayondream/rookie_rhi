@@ -223,7 +223,7 @@ void GlResource::unmap() {
 }
 
 base::Status GlResource::bindless_write(uint32_t /*slot*/, uint32_t /*kind*/) {
-    return base::Status::success();
+    return make_status(RHI_ERR_UNSUPPORTED, "gl: bindless is not supported");
 }
 
 base::Status GlResource::export_external(uint32_t /*handle_type*/,

@@ -18,6 +18,7 @@ struct BackendCaps {
     uint32_t timestamp{0};
     uint32_t external{0};
     uint32_t indirect{0};
+    uint32_t queue_caps{0};
     double timestamp_period_ns{0.0};
     uint32_t subgroup_min{0};
     uint32_t subgroup_max{0};

@@ -64,7 +64,7 @@ rookie::base::Status validate_texture_desc(const rhi_texture_desc_t* desc) {
     if (desc == nullptr) {
         return make_status(RHI_ERR_INVALID_ARGUMENT, "texture desc is null");
     }
-    if (desc->struct_size != sizeof(rhi_texture_desc_t)) {
+    if (desc->struct_size < sizeof(rhi_texture_desc_t)) {
         return make_status(RHI_ERR_INVALID_ARGUMENT, "texture desc struct_size mismatch");
     }
     if (desc->width == 0 || desc->height == 0 || desc->depth == 0) {
@@ -103,7 +103,7 @@ rookie::base::Status validate_buffer_desc(const rhi_buffer_desc_t* desc) {
     if (desc == nullptr) {
         return make_status(RHI_ERR_INVALID_ARGUMENT, "buffer desc is null");
     }
-    if (desc->struct_size != sizeof(rhi_buffer_desc_t)) {
+    if (desc->struct_size < sizeof(rhi_buffer_desc_t)) {
         return make_status(RHI_ERR_INVALID_ARGUMENT, "buffer desc struct_size mismatch");
     }
     if (desc->size == 0) {
@@ -126,7 +126,7 @@ rookie::base::Status validate_sampler_desc(const rhi_sampler_desc_t* desc) {
     if (desc == nullptr) {
         return make_status(RHI_ERR_INVALID_ARGUMENT, "sampler desc is null");
     }
-    if (desc->struct_size != sizeof(rhi_sampler_desc_t)) {
+    if (desc->struct_size < sizeof(rhi_sampler_desc_t)) {
         return make_status(RHI_ERR_INVALID_ARGUMENT, "sampler desc struct_size mismatch");
     }
     if (desc->min_filter > RHI_FILTER_LINEAR_MIPMAP_LINEAR ||
@@ -184,7 +184,7 @@ rookie::base::Status validate_external_desc(rhi_device* device, const rhi_extern
     if (desc == nullptr) {
         return make_status(RHI_ERR_INVALID_ARGUMENT, "external memory desc is null");
     }
-    if (desc->struct_size != sizeof(rhi_external_memory_desc_t)) {
+    if (desc->struct_size < sizeof(rhi_external_memory_desc_t)) {
         return make_status(RHI_ERR_INVALID_ARGUMENT, "external memory desc struct_size mismatch");
     }
     if (desc->handle_type < RHI_HANDLE_D3D12_SHARED || desc->handle_type > RHI_HANDLE_EGL_IMAGE) {
@@ -193,7 +193,7 @@ rookie::base::Status validate_external_desc(rhi_device* device, const rhi_extern
     if (desc->native_handle == nullptr) {
         return make_status(RHI_ERR_INVALID_ARGUMENT, "external native_handle is null");
     }
-    if (desc->plane.struct_size != sizeof(rhi_plane_layout_t)) {
+    if (desc->plane.struct_size < sizeof(rhi_plane_layout_t)) {
         return make_status(RHI_ERR_INVALID_ARGUMENT, "plane layout struct_size mismatch");
     }
     if (desc->plane.width == 0 || desc->plane.height == 0) {
@@ -267,6 +267,7 @@ void destroy_resource_slot(rhi_device* device, uint32_t slot_index) {
     }
     slot.live = false;
     slot.generation = (slot.generation % 0xFFFFFFFFu) + 1u;
+    slot.handle = nullptr;
     slot.kind = RHI_RESOURCE_UNKNOWN;
     slot.size_bytes = 0;
     slot.format = 0;
@@ -320,7 +321,9 @@ rhi_resource_t store_resource(rhi_device* device, std::unique_ptr<BackendResourc
     slot.height = info.height;
     slot.depth = info.depth;
     slot.plane_group = info.plane_group;
-    return make_resource_token(device, index, slot.generation);
+    rhi_resource_t handle = make_resource_token(device, index, slot.generation);
+    slot.handle = handle;
+    return handle;
 }
 
 rhi_status_t resource_status_error(const rookie::base::Status& status) {
@@ -482,7 +485,7 @@ extern "C" rhi_status_t rhi_resource_get_info(rhi_resource_t res, rhi_resource_i
     if (out == nullptr) {
         return resource_status_error(make_status(RHI_ERR_INVALID_ARGUMENT, "out is null"));
     }
-    if (out->struct_size != sizeof(rhi_resource_info_t)) {
+    if (out->struct_size < sizeof(rhi_resource_info_t)) {
         return resource_status_error(
             make_status(RHI_ERR_INVALID_ARGUMENT, "resource info struct_size mismatch"));
     }
@@ -772,7 +775,7 @@ extern "C" rhi_status_t rhi_video_frame_get_info(rhi_video_frame_t frame,
     if (out == nullptr) {
         return resource_status_error(make_status(RHI_ERR_INVALID_ARGUMENT, "out is null"));
     }
-    if (out->struct_size != sizeof(rhi_video_frame_info_t)) {
+    if (out->struct_size < sizeof(rhi_video_frame_info_t)) {
         return resource_status_error(
             make_status(RHI_ERR_INVALID_ARGUMENT, "video frame info struct_size mismatch"));
     }
@@ -991,7 +994,7 @@ extern "C" rhi_status_t rhi_texture_export(rhi_resource_t res, uint32_t handle_t
     if (out == nullptr) {
         return resource_status_error(make_status(RHI_ERR_INVALID_ARGUMENT, "out is null"));
     }
-    if (out->struct_size != sizeof(rhi_external_memory_desc_t)) {
+    if (out->struct_size < sizeof(rhi_external_memory_desc_t)) {
         return resource_status_error(
             make_status(RHI_ERR_INVALID_ARGUMENT, "external desc struct_size mismatch"));
     }
@@ -1047,7 +1050,7 @@ extern "C" rhi_memory_t rhi_memory_create(rhi_device_t device, const rhi_memory_
         set_last_error(RHI_ERR_INVALID_ARGUMENT, "device is null or destroyed");
         return nullptr;
     }
-    if (desc == nullptr || desc->struct_size != sizeof(rhi_memory_desc_t)) {
+    if (desc == nullptr || desc->struct_size < sizeof(rhi_memory_desc_t)) {
         set_last_error(RHI_ERR_INVALID_ARGUMENT, "memory desc is null or struct_size mismatch");
         return nullptr;
     }
@@ -1204,7 +1207,9 @@ rookie::base::Result<rhi_resource_t> create_aliased_resource(rhi_device* device,
         slot.size_bytes = buf_desc->size;
     }
     ++mem_slot->alias_count;
-    return make_resource_token(device, index, slot.generation);
+    rhi_resource_t handle = make_resource_token(device, index, slot.generation);
+    slot.handle = handle;
+    return handle;
 }
 
 }  // namespace
@@ -1288,7 +1293,7 @@ extern "C" rhi_status_t rhi_device_get_texture_memory_requirements(
     if (!device_alive(device) || device->impl == nullptr) {
         return resource_status_error(make_status(RHI_ERR_INVALID_ARGUMENT, "device is invalid"));
     }
-    if (out == nullptr || out->struct_size != sizeof(rhi_memory_requirements_t)) {
+    if (out == nullptr || out->struct_size < sizeof(rhi_memory_requirements_t)) {
         return resource_status_error(make_status(RHI_ERR_INVALID_ARGUMENT,
                                                  "out is null or struct_size mismatch"));
     }
@@ -1314,7 +1319,7 @@ extern "C" rhi_status_t rhi_device_get_buffer_memory_requirements(
     if (!device_alive(device) || device->impl == nullptr) {
         return resource_status_error(make_status(RHI_ERR_INVALID_ARGUMENT, "device is invalid"));
     }
-    if (out == nullptr || out->struct_size != sizeof(rhi_memory_requirements_t)) {
+    if (out == nullptr || out->struct_size < sizeof(rhi_memory_requirements_t)) {
         return resource_status_error(make_status(RHI_ERR_INVALID_ARGUMENT,
                                                  "out is null or struct_size mismatch"));
     }

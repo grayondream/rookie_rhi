@@ -89,7 +89,7 @@ extern "C" rhi_device_t rhi_device_create(const rhi_device_desc_t* desc) {
         set_last_error(RHI_ERR_INVALID_ARGUMENT, "device desc is null");
         return nullptr;
     }
-    if (desc->struct_size != sizeof(rhi_device_desc_t)) {
+    if (desc->struct_size < sizeof(rhi_device_desc_t)) {
         set_last_error(RHI_ERR_INVALID_ARGUMENT, "device desc struct_size mismatch");
         return nullptr;
     }
@@ -152,10 +152,14 @@ extern "C" rhi_device_t rhi_device_create(const rhi_device_desc_t* desc) {
 
 extern "C" void rhi_device_destroy(rhi_device_t device) {
     using namespace rookie::rhi;
-    if (device == nullptr || !device->alive) {
+    if (device == nullptr) {
         return;
     }
-    drain_deferred_releases(device);
+    std::lock_guard lock(device->mutex);
+    if (!device->alive.load(std::memory_order_acquire)) {
+        return;
+    }
+    device->alive.store(false, std::memory_order_release);
     if (device->impl != nullptr) {
         for (QueueSlot& queue : device->queues) {
             if (queue.live && queue.impl != nullptr) {
@@ -202,7 +206,7 @@ extern "C" rhi_status_t rhi_device_get_info(rhi_device_t device, rhi_device_info
         set_last_error(RHI_ERR_INVALID_ARGUMENT, "device is null or destroyed");
         return RHI_ERR_INVALID_ARGUMENT;
     }
-    if (out == nullptr || out->struct_size != sizeof(rhi_device_info_t)) {
+    if (out == nullptr || out->struct_size < sizeof(rhi_device_info_t)) {
         set_last_error(RHI_ERR_INVALID_ARGUMENT,
                        "device info is null or struct_size mismatch");
         return RHI_ERR_INVALID_ARGUMENT;
@@ -260,6 +264,10 @@ extern "C" uint32_t rhi_device_get_indirect_caps(rhi_device_t device) {
     return rookie::rhi::device_alive(device) ? device->caps.indirect : 0u;
 }
 
+extern "C" uint32_t rhi_device_get_queue_caps(rhi_device_t device) {
+    return rookie::rhi::device_alive(device) ? device->caps.queue_caps : 0u;
+}
+
 extern "C" double rhi_device_get_timestamp_period_ns(rhi_device_t device) {
     if (!rookie::rhi::device_alive(device) || (device->caps.timestamp & RHI_TIMESTAMP_PER_QUEUE) == 0u) {
         return 0.0;
@@ -285,7 +293,7 @@ extern "C" rhi_status_t rhi_device_get_subgroup_size(rhi_device_t device, uint32
         set_last_error(RHI_ERR_INVALID_ARGUMENT, "out is null");
         return RHI_ERR_INVALID_ARGUMENT;
     }
-    if (out->struct_size != sizeof(rhi_subgroup_size_t)) {
+    if (out->struct_size < sizeof(rhi_subgroup_size_t)) {
         set_last_error(RHI_ERR_INVALID_ARGUMENT, "subgroup size struct_size mismatch");
         return RHI_ERR_INVALID_ARGUMENT;
     }

@@ -494,4 +494,208 @@ TEST(ComputeTest, VulkanIndirectDispatch) {
     rhi_device_destroy(device);
 }
 
+TEST(ComputeTest, BindlessComputeSamplesAndWrites) {
+    rhi_device_desc_t device_desc = make_device_desc(RHI_BACKEND_VULKAN);
+    rhi_device_t device = rhi_device_create(&device_desc);
+    ASSERT_NE(device, nullptr) << last_error_message();
+    const uint32_t caps = rhi_device_get_bindless_caps(device);
+    ASSERT_NE(caps & RHI_BINDLESS_PARTIALLY_BOUND, 0u);
+    ASSERT_NE(caps & RHI_BINDLESS_SAMPLED_IMAGE, 0u);
+    ASSERT_NE(caps & RHI_BINDLESS_STORAGE_IMAGE, 0u);
+    ASSERT_NE(caps & RHI_BINDLESS_BUFFER, 0u);
+    ASSERT_NE(caps & RHI_BINDLESS_SAMPLER, 0u);
+    ASSERT_GT(rhi_device_get_bindless_slot_limit(device, RHI_BINDLESS_KIND_SAMPLED_IMAGE), 0u);
+
+    rhi_texture_desc_t texture_desc{};
+    texture_desc.struct_size = sizeof(texture_desc);
+    texture_desc.width = 16;
+    texture_desc.height = 16;
+    texture_desc.depth = 1;
+    texture_desc.mip_levels = 1;
+    texture_desc.array_layers = 1;
+    texture_desc.sample_count = 1;
+    texture_desc.format = RHI_FORMAT_RGBA32_FLOAT;
+    texture_desc.usage = RHI_USAGE_SAMPLED | RHI_USAGE_STORAGE | RHI_USAGE_TRANSFER_SRC;
+    rhi_resource_t source = rhi_texture_create(device, &texture_desc);
+    ASSERT_NE(source, nullptr) << last_error_message();
+    rhi_resource_t dest = rhi_texture_create(device, &texture_desc);
+    ASSERT_NE(dest, nullptr) << last_error_message();
+
+    rhi_sampler_desc_t sampler_desc{};
+    sampler_desc.struct_size = sizeof(sampler_desc);
+    sampler_desc.min_filter = RHI_FILTER_NEAREST;
+    sampler_desc.mag_filter = RHI_FILTER_NEAREST;
+    sampler_desc.mip_filter = RHI_FILTER_NEAREST;
+    sampler_desc.address_u = RHI_ADDRESS_CLAMP_TO_EDGE;
+    sampler_desc.address_v = RHI_ADDRESS_CLAMP_TO_EDGE;
+    sampler_desc.address_w = RHI_ADDRESS_CLAMP_TO_EDGE;
+    sampler_desc.anisotropy = 1;
+    rhi_resource_t sampler = rhi_sampler_create(device, &sampler_desc);
+    ASSERT_NE(sampler, nullptr) << last_error_message();
+
+    constexpr uint32_t kWidth = 16;
+    constexpr uint32_t kHeight = 16;
+    constexpr uint32_t kValueFloats = kWidth * 4;
+    rhi_buffer_desc_t values_desc =
+        make_buffer_desc(kValueFloats * sizeof(float), RHI_USAGE_STORAGE);
+    rhi_resource_t values = rhi_buffer_create(device, &values_desc);
+    ASSERT_NE(values, nullptr) << last_error_message();
+    void* mapped = nullptr;
+    ASSERT_EQ(rhi_buffer_map(values, 0, kValueFloats * sizeof(float), &mapped), RHI_OK)
+        << last_error_message();
+    auto* value_data = static_cast<float*>(mapped);
+    for (uint32_t i = 0; i < kValueFloats; ++i) {
+        value_data[i] = 0.01F * static_cast<float>(i % 4 + 1);
+    }
+    rhi_buffer_unmap(values);
+
+    constexpr uint64_t kIndexBytes = 4 * sizeof(uint32_t);
+    rhi_buffer_desc_t index_desc = make_buffer_desc(kIndexBytes, RHI_USAGE_STORAGE);
+    rhi_resource_t index_buffer = rhi_buffer_create(device, &index_desc);
+    ASSERT_NE(index_buffer, nullptr) << last_error_message();
+
+    const rhi_bindless_handle_t texture_handle = rhi_resource_get_bindless_handle(source);
+    ASSERT_NE(texture_handle, RHI_BINDLESS_HANDLE_INVALID) << last_error_message();
+    const rhi_bindless_handle_t buffer_handle = rhi_resource_get_bindless_handle(values);
+    ASSERT_NE(buffer_handle, RHI_BINDLESS_HANDLE_INVALID) << last_error_message();
+    const rhi_bindless_handle_t sampler_handle = rhi_resource_get_bindless_handle(sampler);
+    ASSERT_NE(sampler_handle, RHI_BINDLESS_HANDLE_INVALID) << last_error_message();
+    const rhi_bindless_handle_t output_handle =
+        rhi_resource_get_bindless_handle_ex(dest, RHI_BINDLESS_KIND_STORAGE_IMAGE);
+    ASSERT_NE(output_handle, RHI_BINDLESS_HANDLE_INVALID) << last_error_message();
+
+    ASSERT_EQ(rhi_buffer_map(index_buffer, 0, kIndexBytes, &mapped), RHI_OK)
+        << last_error_message();
+    auto* slots = static_cast<uint32_t*>(mapped);
+    slots[0] = rhi_bindless_handle_get_slot(texture_handle);
+    slots[1] = rhi_bindless_handle_get_slot(buffer_handle);
+    slots[2] = rhi_bindless_handle_get_slot(sampler_handle);
+    slots[3] = rhi_bindless_handle_get_slot(output_handle);
+    rhi_buffer_unmap(index_buffer);
+
+    const uint64_t readback_size =
+        static_cast<uint64_t>(kWidth) * kHeight * 4ull * sizeof(float);
+    rhi_buffer_desc_t readback_desc =
+        make_buffer_desc(readback_size, RHI_USAGE_TRANSFER_DST);
+    rhi_resource_t readback = rhi_buffer_create(device, &readback_desc);
+    ASSERT_NE(readback, nullptr) << last_error_message();
+
+    rhi_compute_pipeline_desc_t fill_desc =
+        make_compute_desc("tests/shaders/compute_image.hlsl");
+    rhi_pipeline_t fill_pipeline = rhi_compute_pipeline_create(device, &fill_desc);
+    ASSERT_NE(fill_pipeline, nullptr) << last_error_message();
+
+    rhi_compute_pipeline_desc_t bindless_desc{};
+    bindless_desc.struct_size = sizeof(bindless_desc);
+    bindless_desc.compute_shader_path = "tests/shaders/compute_bindless.hlsl";
+    rhi_pipeline_t bindless_pipeline =
+        rhi_compute_pipeline_create(device, &bindless_desc);
+    ASSERT_NE(bindless_pipeline, nullptr) << last_error_message();
+
+    ComputeQueueCmd queue_cmd = create_compute_queue_cmd(device);
+    rhi_queue_t queue = queue_cmd.queue;
+    ASSERT_NE(queue, nullptr) << last_error_message();
+    rhi_cmd_t cmd = queue_cmd.cmd;
+    ASSERT_NE(cmd, nullptr) << last_error_message();
+    rhi_timeline_t timeline = rhi_timeline_create(device, 0);
+    ASSERT_NE(timeline, nullptr) << last_error_message();
+
+    struct FillParams {
+        float color[4];
+    } fill_params{{0.20F, 0.40F, 0.60F, 1.0F}};
+
+    ASSERT_EQ(rhi_cmd_begin(cmd), RHI_OK) << last_error_message();
+    rhi_barrier_desc_t source_to_general{};
+    source_to_general.struct_size = sizeof(source_to_general);
+    source_to_general.before_stage_mask = RHI_STAGE_TOP_OF_PIPE;
+    source_to_general.after_stage_mask = RHI_STAGE_COMPUTE_SHADER;
+    source_to_general.after_access_mask = RHI_ACCESS_SHADER_WRITE;
+    source_to_general.layout = RHI_LAYOUT_GENERAL;
+    source_to_general.resource = source;
+    rhi_cmd_barrier_enhanced(cmd, &source_to_general, 1);
+
+    rhi_barrier_desc_t dest_to_general{};
+    dest_to_general.struct_size = sizeof(dest_to_general);
+    dest_to_general.before_stage_mask = RHI_STAGE_TOP_OF_PIPE;
+    dest_to_general.after_stage_mask = RHI_STAGE_COMPUTE_SHADER;
+    dest_to_general.after_access_mask = RHI_ACCESS_SHADER_WRITE;
+    dest_to_general.layout = RHI_LAYOUT_GENERAL;
+    dest_to_general.resource = dest;
+    rhi_cmd_barrier_enhanced(cmd, &dest_to_general, 1);
+
+    rhi_cmd_bind_pipeline(cmd, fill_pipeline);
+    rhi_cmd_bind_texture(cmd, RHI_BINDING_UAV_SLOT(0), source);
+    rhi_cmd_push_constants(cmd, RHI_SHADER_STAGE_COMPUTE, 0, sizeof(fill_params),
+                           &fill_params);
+    rhi_cmd_dispatch(cmd, 2, 2, 1);
+
+    rhi_barrier_desc_t source_to_read{};
+    source_to_read.struct_size = sizeof(source_to_read);
+    source_to_read.before_stage_mask = RHI_STAGE_COMPUTE_SHADER;
+    source_to_read.before_access_mask = RHI_ACCESS_SHADER_WRITE;
+    source_to_read.after_stage_mask = RHI_STAGE_COMPUTE_SHADER;
+    source_to_read.after_access_mask = RHI_ACCESS_SHADER_READ;
+    source_to_read.layout = RHI_LAYOUT_SHADER_READ_ONLY;
+    source_to_read.resource = source;
+    rhi_cmd_barrier_enhanced(cmd, &source_to_read, 1);
+
+    add_barrier(cmd, values, RHI_STAGE_HOST, RHI_ACCESS_HOST_WRITE,
+                RHI_STAGE_COMPUTE_SHADER, RHI_ACCESS_SHADER_READ);
+    add_barrier(cmd, index_buffer, RHI_STAGE_HOST, RHI_ACCESS_HOST_WRITE,
+                RHI_STAGE_COMPUTE_SHADER, RHI_ACCESS_SHADER_READ);
+
+    rhi_bindless_dispatch_desc_t bindless{};
+    bindless.struct_size = sizeof(bindless);
+    bindless.index_buffer = index_buffer;
+    bindless.index_offset = 0;
+    bindless.root_constant_offset = RHI_BINDLESS_NO_ROOT_CONSTANT;
+    rhi_cmd_set_bindless_indices(cmd, &bindless);
+    rhi_cmd_bind_pipeline(cmd, bindless_pipeline);
+    rhi_cmd_dispatch(cmd, kWidth, kHeight, 1);
+
+    rhi_barrier_desc_t dest_to_transfer{};
+    dest_to_transfer.struct_size = sizeof(dest_to_transfer);
+    dest_to_transfer.before_stage_mask = RHI_STAGE_COMPUTE_SHADER;
+    dest_to_transfer.before_access_mask = RHI_ACCESS_SHADER_WRITE;
+    dest_to_transfer.after_stage_mask = RHI_STAGE_TRANSFER;
+    dest_to_transfer.after_access_mask = RHI_ACCESS_TRANSFER_READ;
+    dest_to_transfer.layout = RHI_LAYOUT_TRANSFER_SRC;
+    dest_to_transfer.resource = dest;
+    rhi_cmd_barrier_enhanced(cmd, &dest_to_transfer, 1);
+    rhi_cmd_copy_texture_to_buffer(cmd, dest, readback, 0);
+    add_barrier(cmd, readback, RHI_STAGE_TRANSFER, RHI_ACCESS_TRANSFER_WRITE,
+                RHI_STAGE_HOST, RHI_ACCESS_HOST_READ);
+    ASSERT_EQ(rhi_cmd_end(cmd), RHI_OK) << last_error_message();
+    ASSERT_EQ(rhi_queue_submit(queue, cmd, timeline, 1), RHI_OK) << last_error_message();
+    ASSERT_EQ(rhi_timeline_wait_timeout(timeline, 1, 2000000000ull), RHI_OK)
+        << last_error_message();
+
+    ASSERT_EQ(rhi_buffer_map(readback, 0, readback_size, &mapped), RHI_OK)
+        << last_error_message();
+    const auto* output_values = static_cast<const float*>(mapped);
+    for (uint32_t y = 0; y < kHeight; ++y) {
+        for (uint32_t x = 0; x < kWidth; ++x) {
+            const uint64_t base = (static_cast<uint64_t>(y) * kWidth + x) * 4ull;
+            EXPECT_NEAR(output_values[base + 0], 0.20F + 0.01F, 1.0e-5F);
+            EXPECT_NEAR(output_values[base + 1], 0.40F + 0.02F, 1.0e-5F);
+            EXPECT_NEAR(output_values[base + 2], 0.60F + 0.03F, 1.0e-5F);
+            EXPECT_NEAR(output_values[base + 3], 1.00F + 0.04F, 1.0e-5F);
+        }
+    }
+    rhi_buffer_unmap(readback);
+
+    rhi_cmd_destroy(cmd);
+    rhi_timeline_destroy(timeline);
+    rhi_queue_destroy(queue);
+    rhi_pipeline_destroy(bindless_pipeline);
+    rhi_pipeline_destroy(fill_pipeline);
+    rhi_resource_destroy(readback);
+    rhi_resource_destroy(index_buffer);
+    rhi_resource_destroy(values);
+    rhi_resource_destroy(sampler);
+    rhi_resource_destroy(dest);
+    rhi_resource_destroy(source);
+    rhi_device_destroy(device);
+}
+
 }  // namespace

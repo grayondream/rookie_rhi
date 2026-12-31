@@ -65,14 +65,6 @@ bool has_extension(const std::vector<VkExtensionProperties>& props, const char* 
     return false;
 }
 
-uint32_t clamp_slot_limit(uint64_t value) {
-    constexpr uint64_t kMaxSlot = 0xFFFFFu;
-    if (value == 0) {
-        return 0;
-    }
-    return static_cast<uint32_t>(std::min(value, kMaxSlot));
-}
-
 VkFilter to_vk_filter(uint32_t filter) {
     switch (filter) {
         case RHI_FILTER_NEAREST:
@@ -119,6 +111,7 @@ VulkanDevice::~VulkanDevice() {
 void VulkanDevice::destroy_partial() {
     if (device_ != VK_NULL_HANDLE) {
         vkDeviceWaitIdle(device_);
+        destroy_bindless_resources();
         vkDestroyDevice(device_, nullptr);
         device_ = VK_NULL_HANDLE;
     }
@@ -317,6 +310,17 @@ base::Status VulkanDevice::init(const rhi_device_desc_t& desc) {
     draw_indirect_count_enabled_ = enabled12.drawIndirectCount == VK_TRUE;
     host_query_reset_enabled_ = enabled12.hostQueryReset == VK_TRUE;
     dynamic_rendering_enabled_ = enabled13.dynamicRendering == VK_TRUE;
+    bindless_eligible_ = enabled12.descriptorIndexing == VK_TRUE &&
+                         enabled12.descriptorBindingPartiallyBound == VK_TRUE &&
+                         enabled12.runtimeDescriptorArray == VK_TRUE &&
+                         enabled12.shaderSampledImageArrayNonUniformIndexing == VK_TRUE &&
+                         enabled12.shaderStorageImageArrayNonUniformIndexing == VK_TRUE &&
+                         enabled12.shaderStorageBufferArrayNonUniformIndexing == VK_TRUE;
+    bindless_update_after_bind_ =
+        enabled12.descriptorBindingSampledImageUpdateAfterBind == VK_TRUE &&
+        enabled12.descriptorBindingStorageImageUpdateAfterBind == VK_TRUE &&
+        enabled12.descriptorBindingStorageBufferUpdateAfterBind == VK_TRUE;
+    bindless_runtime_array_ = enabled12.runtimeDescriptorArray == VK_TRUE;
 
     struct QueueRequest {
         uint32_t family;
@@ -391,6 +395,15 @@ base::Status VulkanDevice::init(const rhi_device_desc_t& desc) {
 
     vkGetPhysicalDeviceMemoryProperties(physical_, &memory_properties_);
     probe_capabilities(desc);
+    if (caps_.bindless != RHI_BINDLESS_NONE) {
+        if (!create_bindless_resources().ok()) {
+            caps_.bindless = RHI_BINDLESS_NONE;
+            for (uint32_t i = 0; i < 5; ++i) {
+                caps_.bindless_limit[i] = 0;
+            }
+            bindless_limit_ = 0;
+        }
+    }
     return base::Status::success();
 }
 
@@ -466,56 +479,77 @@ void VulkanDevice::probe_capabilities(const rhi_device_desc_t& /*desc*/) {
         caps_.modern |= RHI_MODERN_INDIRECT_COUNT;
     }
     caps_.indirect |= RHI_INDIRECT_DRAW | RHI_INDIRECT_DISPATCH | RHI_INDIRECT_LAYOUT_VULKAN;
+    caps_.queue_caps = RHI_QUEUE_CAP_ASYNC_SUBMIT | RHI_QUEUE_CAP_GPU_TIMELINE_WAIT;
     if (draw_indirect_count_enabled_) {
         caps_.indirect |= RHI_INDIRECT_COUNT_NATIVE;
     }
 
-    // Bindless: enable capabilities only when the corresponding features were enabled.
-    if (features12.descriptorIndexing == VK_TRUE) {
-        uint32_t bindless = RHI_BINDLESS_BUFFER | RHI_BINDLESS_SAMPLED_IMAGE |
-                            RHI_BINDLESS_STORAGE_IMAGE | RHI_BINDLESS_SAMPLER;
-        if (features12.descriptorBindingPartiallyBound == VK_TRUE) {
-            bindless |= RHI_BINDLESS_PARTIALLY_BOUND;
+    // Bindless: bounded descriptor arrays with partial binding / update-after-bind.
+    caps_.bindless = RHI_BINDLESS_NONE;
+    for (uint32_t i = 0; i < 5; ++i) {
+        caps_.bindless_limit[i] = 0;
+    }
+    bindless_limit_ = 0;
+    if (bindless_eligible_) {
+        const VkPhysicalDeviceLimits& limits = properties2.properties.limits;
+        const bool uab = bindless_update_after_bind_;
+        auto min_limit = [](uint64_t a, uint64_t b) -> uint64_t {
+            if (a == 0) {
+                return b;
+            }
+            if (b == 0) {
+                return a;
+            }
+            return a < b ? a : b;
+        };
+        uint64_t sampled = uab
+            ? min_limit(indexing_props.maxPerStageDescriptorUpdateAfterBindSampledImages,
+                        indexing_props.maxDescriptorSetUpdateAfterBindSampledImages)
+            : min_limit(limits.maxPerStageDescriptorSampledImages,
+                        limits.maxDescriptorSetSampledImages);
+        uint64_t storage_image = uab
+            ? min_limit(indexing_props.maxPerStageDescriptorUpdateAfterBindStorageImages,
+                        indexing_props.maxDescriptorSetUpdateAfterBindStorageImages)
+            : min_limit(limits.maxPerStageDescriptorStorageImages,
+                        limits.maxDescriptorSetStorageImages);
+        uint64_t storage_buffer = uab
+            ? min_limit(indexing_props.maxPerStageDescriptorUpdateAfterBindStorageBuffers,
+                        indexing_props.maxDescriptorSetUpdateAfterBindStorageBuffers)
+            : min_limit(limits.maxPerStageDescriptorStorageBuffers,
+                        limits.maxDescriptorSetStorageBuffers);
+        uint64_t sampler = min_limit(limits.maxPerStageDescriptorSamplers,
+                                     limits.maxDescriptorSetSamplers);
+        uint64_t limit = sampled;
+        const uint64_t others[] = {storage_image, storage_buffer, sampler};
+        for (uint64_t value : others) {
+            if (value < limit) {
+                limit = value;
+            }
         }
-        if (features12.descriptorBindingSampledImageUpdateAfterBind == VK_TRUE &&
-            features12.descriptorBindingStorageImageUpdateAfterBind == VK_TRUE &&
-            features12.descriptorBindingStorageBufferUpdateAfterBind == VK_TRUE) {
-            bindless |= RHI_BINDLESS_UPDATE_AFTER_BIND;
+        if (uab && indexing_props.maxUpdateAfterBindDescriptorsInAllPools > 0) {
+            const uint64_t pool_limit =
+                indexing_props.maxUpdateAfterBindDescriptorsInAllPools / 4u;
+            if (pool_limit < limit) {
+                limit = pool_limit;
+            }
         }
-        if (features12.runtimeDescriptorArray == VK_TRUE) {
-            bindless |= RHI_BINDLESS_UNBOUNDED;
+        constexpr uint64_t kBindlessLimitCap = 4096;
+        if (limit > kBindlessLimitCap) {
+            limit = kBindlessLimitCap;
         }
-        caps_.bindless = bindless;
-        caps_.bindless_limit[RHI_BINDLESS_KIND_SAMPLED_IMAGE] =
-            clamp_slot_limit(indexing_props.maxPerStageDescriptorUpdateAfterBindSampledImages);
-        caps_.bindless_limit[RHI_BINDLESS_KIND_STORAGE_IMAGE] =
-            clamp_slot_limit(indexing_props.maxPerStageDescriptorUpdateAfterBindStorageImages);
-        caps_.bindless_limit[RHI_BINDLESS_KIND_BUFFER] =
-            clamp_slot_limit(indexing_props.maxPerStageDescriptorUpdateAfterBindStorageBuffers);
-        caps_.bindless_limit[RHI_BINDLESS_KIND_SAMPLER] =
-            clamp_slot_limit(indexing_props.maxPerStageDescriptorUpdateAfterBindSamplers);
-        for (uint32_t kind = 1; kind <= 4; ++kind) {
-            if (caps_.bindless_limit[kind] == 0) {
-                switch (kind) {
-                    case RHI_BINDLESS_KIND_SAMPLED_IMAGE:
-                        caps_.bindless_limit[kind] = clamp_slot_limit(
-                            properties2.properties.limits.maxPerStageDescriptorSampledImages);
-                        break;
-                    case RHI_BINDLESS_KIND_STORAGE_IMAGE:
-                        caps_.bindless_limit[kind] = clamp_slot_limit(
-                            properties2.properties.limits.maxPerStageDescriptorStorageImages);
-                        break;
-                    case RHI_BINDLESS_KIND_BUFFER:
-                        caps_.bindless_limit[kind] = clamp_slot_limit(
-                            properties2.properties.limits.maxPerStageDescriptorStorageBuffers);
-                        break;
-                    case RHI_BINDLESS_KIND_SAMPLER:
-                        caps_.bindless_limit[kind] = clamp_slot_limit(
-                            properties2.properties.limits.maxPerStageDescriptorSamplers);
-                        break;
-                    default:
-                        break;
-                }
+        if (limit > 0) {
+            bindless_limit_ = static_cast<uint32_t>(limit);
+            for (uint32_t i = 1; i <= 4; ++i) {
+                caps_.bindless_limit[i] = bindless_limit_;
+            }
+            caps_.bindless = RHI_BINDLESS_PARTIALLY_BOUND | RHI_BINDLESS_BUFFER |
+                             RHI_BINDLESS_SAMPLED_IMAGE | RHI_BINDLESS_STORAGE_IMAGE |
+                             RHI_BINDLESS_SAMPLER;
+            if (bindless_update_after_bind_) {
+                caps_.bindless |= RHI_BINDLESS_UPDATE_AFTER_BIND;
+            }
+            if (bindless_runtime_array_) {
+                caps_.bindless |= RHI_BINDLESS_UNBOUNDED;
             }
         }
     }
@@ -583,6 +617,206 @@ void VulkanDevice::probe_capabilities(const rhi_device_desc_t& /*desc*/) {
         }
     }
     caps_.external = external;
+}
+
+base::Status VulkanDevice::create_bindless_resources() {
+    if (device_ == VK_NULL_HANDLE || bindless_limit_ == 0) {
+        return make_status(RHI_ERR_UNSUPPORTED, "vulkan: bindless descriptors unavailable");
+    }
+
+    VkDescriptorSetLayoutCreateInfo empty_info{};
+    empty_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+    VkResult result = vkCreateDescriptorSetLayout(device_, &empty_info, nullptr,
+                                                  &empty_descriptor_set_layout_);
+    if (result != VK_SUCCESS) {
+        return vk_error("vkCreateDescriptorSetLayout(empty)", result);
+    }
+
+    const uint32_t bindings[4] = {
+        kBindlessBindingSampledImage,
+        kBindlessBindingBuffer,
+        kBindlessBindingStorageImage,
+        kBindlessBindingSampler,
+    };
+    const VkDescriptorType types[4] = {
+        VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+        VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+        VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+        VK_DESCRIPTOR_TYPE_SAMPLER,
+    };
+    VkDescriptorSetLayoutBinding layout_bindings[4]{};
+    VkDescriptorBindingFlags binding_flags[4]{};
+    VkDescriptorPoolSize pool_sizes[4]{};
+    for (uint32_t i = 0; i < 4; ++i) {
+        layout_bindings[i].binding = bindings[i];
+        layout_bindings[i].descriptorType = types[i];
+        layout_bindings[i].descriptorCount = bindless_limit_;
+        layout_bindings[i].stageFlags =
+            VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT |
+            VK_SHADER_STAGE_COMPUTE_BIT;
+        binding_flags[i] = VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT;
+        if (bindless_update_after_bind_) {
+            binding_flags[i] |= VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT;
+        }
+        pool_sizes[i].type = types[i];
+        pool_sizes[i].descriptorCount = bindless_limit_;
+    }
+
+    VkDescriptorSetLayoutBindingFlagsCreateInfo flags_info{};
+    flags_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO;
+    flags_info.bindingCount = 4;
+    flags_info.pBindingFlags = binding_flags;
+    VkDescriptorSetLayoutCreateInfo bindless_info{};
+    bindless_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+    bindless_info.pNext = &flags_info;
+    bindless_info.bindingCount = 4;
+    bindless_info.pBindings = layout_bindings;
+    result = vkCreateDescriptorSetLayout(device_, &bindless_info, nullptr,
+                                         &bindless_descriptor_set_layout_);
+    if (result != VK_SUCCESS) {
+        destroy_bindless_resources();
+        return vk_error("vkCreateDescriptorSetLayout(bindless)", result);
+    }
+
+    VkDescriptorPoolCreateInfo pool_info{};
+    pool_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+    if (bindless_update_after_bind_) {
+        pool_info.flags = VK_DESCRIPTOR_POOL_CREATE_UPDATE_AFTER_BIND_BIT;
+    }
+    pool_info.maxSets = 1;
+    pool_info.poolSizeCount = 4;
+    pool_info.pPoolSizes = pool_sizes;
+    result = vkCreateDescriptorPool(device_, &pool_info, nullptr,
+                                    &bindless_descriptor_pool_);
+    if (result != VK_SUCCESS) {
+        destroy_bindless_resources();
+        return vk_error("vkCreateDescriptorPool(bindless)", result);
+    }
+
+    VkDescriptorSetLayout set_layout = bindless_descriptor_set_layout_;
+    VkDescriptorSetAllocateInfo alloc_info{};
+    alloc_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+    alloc_info.descriptorPool = bindless_descriptor_pool_;
+    alloc_info.descriptorSetCount = 1;
+    alloc_info.pSetLayouts = &set_layout;
+    result = vkAllocateDescriptorSets(device_, &alloc_info, &bindless_descriptor_set_);
+    if (result != VK_SUCCESS) {
+        destroy_bindless_resources();
+        return vk_error("vkAllocateDescriptorSets(bindless)", result);
+    }
+
+    VkDescriptorSetLayoutBinding index_binding{};
+    index_binding.binding = kBindlessIndexBinding;
+    index_binding.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    index_binding.descriptorCount = 1;
+    index_binding.stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT |
+                               VK_SHADER_STAGE_COMPUTE_BIT;
+    VkDescriptorSetLayoutCreateInfo index_info{};
+    index_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+    index_info.bindingCount = 1;
+    index_info.pBindings = &index_binding;
+    result = vkCreateDescriptorSetLayout(device_, &index_info, nullptr,
+                                         &index_descriptor_set_layout_);
+    if (result != VK_SUCCESS) {
+        destroy_bindless_resources();
+        return vk_error("vkCreateDescriptorSetLayout(index)", result);
+    }
+    return base::Status::success();
+}
+
+void VulkanDevice::destroy_bindless_resources() {
+    if (device_ == VK_NULL_HANDLE) {
+        return;
+    }
+    if (bindless_descriptor_pool_ != VK_NULL_HANDLE) {
+        vkDestroyDescriptorPool(device_, bindless_descriptor_pool_, nullptr);
+        bindless_descriptor_pool_ = VK_NULL_HANDLE;
+    }
+    bindless_descriptor_set_ = VK_NULL_HANDLE;
+    if (bindless_descriptor_set_layout_ != VK_NULL_HANDLE) {
+        vkDestroyDescriptorSetLayout(device_, bindless_descriptor_set_layout_, nullptr);
+        bindless_descriptor_set_layout_ = VK_NULL_HANDLE;
+    }
+    if (index_descriptor_set_layout_ != VK_NULL_HANDLE) {
+        vkDestroyDescriptorSetLayout(device_, index_descriptor_set_layout_, nullptr);
+        index_descriptor_set_layout_ = VK_NULL_HANDLE;
+    }
+    if (empty_descriptor_set_layout_ != VK_NULL_HANDLE) {
+        vkDestroyDescriptorSetLayout(device_, empty_descriptor_set_layout_, nullptr);
+        empty_descriptor_set_layout_ = VK_NULL_HANDLE;
+    }
+}
+
+base::Status VulkanDevice::write_bindless_descriptor(uint32_t slot, uint32_t kind,
+                                                     VulkanResource* resource) {
+    if (bindless_descriptor_set_ == VK_NULL_HANDLE) {
+        return make_status(RHI_ERR_UNSUPPORTED, "vulkan: bindless descriptors unavailable");
+    }
+    if (slot == 0 || slot >= bindless_limit_) {
+        return make_status(RHI_ERR_INVALID_ARGUMENT, "vulkan: bindless slot out of range");
+    }
+    if (resource == nullptr) {
+        return make_status(RHI_ERR_INVALID_ARGUMENT, "vulkan: bindless resource is null");
+    }
+
+    VkWriteDescriptorSet write{};
+    write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    write.dstSet = bindless_descriptor_set_;
+    write.dstArrayElement = slot;
+    write.descriptorCount = 1;
+    VkDescriptorImageInfo image_info{};
+    VkDescriptorBufferInfo buffer_info{};
+    const VkImageLayout image_layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    switch (kind) {
+        case RHI_BINDLESS_KIND_SAMPLED_IMAGE:
+            if (resource->image_view_ == VK_NULL_HANDLE) {
+                return make_status(RHI_ERR_INVALID_ARGUMENT,
+                                   "vulkan: bindless resource has no image view");
+            }
+            write.dstBinding = kBindlessBindingSampledImage;
+            write.descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+            image_info.imageView = resource->image_view_;
+            image_info.imageLayout = image_layout;
+            write.pImageInfo = &image_info;
+            break;
+        case RHI_BINDLESS_KIND_STORAGE_IMAGE:
+            if (resource->image_view_ == VK_NULL_HANDLE) {
+                return make_status(RHI_ERR_INVALID_ARGUMENT,
+                                   "vulkan: bindless resource has no image view");
+            }
+            write.dstBinding = kBindlessBindingStorageImage;
+            write.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+            image_info.imageView = resource->image_view_;
+            image_info.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+            write.pImageInfo = &image_info;
+            break;
+        case RHI_BINDLESS_KIND_BUFFER:
+            if (resource->buffer_ == VK_NULL_HANDLE) {
+                return make_status(RHI_ERR_INVALID_ARGUMENT,
+                                   "vulkan: bindless resource has no buffer");
+            }
+            write.dstBinding = kBindlessBindingBuffer;
+            write.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+            buffer_info.buffer = resource->buffer_;
+            buffer_info.offset = 0;
+            buffer_info.range = VK_WHOLE_SIZE;
+            write.pBufferInfo = &buffer_info;
+            break;
+        case RHI_BINDLESS_KIND_SAMPLER:
+            if (resource->sampler_ == VK_NULL_HANDLE) {
+                return make_status(RHI_ERR_INVALID_ARGUMENT,
+                                   "vulkan: bindless resource has no sampler");
+            }
+            write.dstBinding = kBindlessBindingSampler;
+            write.descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER;
+            image_info.sampler = resource->sampler_;
+            write.pImageInfo = &image_info;
+            break;
+        default:
+            return make_status(RHI_ERR_INVALID_ARGUMENT, "vulkan: unknown bindless kind");
+    }
+    vkUpdateDescriptorSets(device_, 1, &write, 0, nullptr);
+    return base::Status::success();
 }
 
 base::Status VulkanDevice::get_subgroup_size(uint32_t /*shader_stage*/, uint32_t* min_size,

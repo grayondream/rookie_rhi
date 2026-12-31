@@ -102,6 +102,14 @@ typedef enum rhi_external_caps_t {
     RHI_EXTERNAL_MULTI_PLANE = 1u << 8,
 } rhi_external_caps_t;
 
+typedef enum rhi_queue_caps_t {
+    RHI_QUEUE_CAP_NONE = 0,
+    /* submit 立即返回；false/0 表示 submit 在返回前完成 GPU 工作（同步提交） */
+    RHI_QUEUE_CAP_ASYNC_SUBMIT = 1u << 0,
+    /* rhi_cmd_wait_timeline 由 GPU 等待；false/0 时上层必须在 CPU 侧 wait */
+    RHI_QUEUE_CAP_GPU_TIMELINE_WAIT = 1u << 1,
+} rhi_queue_caps_t;
+
 typedef enum rhi_indirect_caps_t {
     RHI_INDIRECT_NONE = 0,
     RHI_INDIRECT_DRAW = 1u << 0,
@@ -124,6 +132,7 @@ RHI_API uint32_t rhi_device_get_subgroup_caps(rhi_device_t device);
 RHI_API uint32_t rhi_device_get_timestamp_caps(rhi_device_t device);
 RHI_API uint32_t rhi_device_get_external_caps(rhi_device_t device);
 RHI_API uint32_t rhi_device_get_indirect_caps(rhi_device_t device);
+RHI_API uint32_t rhi_device_get_queue_caps(rhi_device_t device);
 
 RHI_API double rhi_device_get_timestamp_period_ns(rhi_device_t device);
 RHI_API uint32_t rhi_device_get_bindless_slot_limit(rhi_device_t device, uint32_t kind);

@@ -40,13 +40,37 @@ rhi_device* cmd_device_or_null(rhi_cmd_t cmd) {
     return handle_device_or_null(cmd);
 }
 
-bool record_pool_index(CommandSlot* cmd, uint32_t pool_index) {
-    if (std::find(cmd->query_pool_indices.begin(), cmd->query_pool_indices.end(), pool_index) ==
-        cmd->query_pool_indices.end()) {
-        cmd->query_pool_indices.push_back(pool_index);
-        return true;
+bool record_pool_index(CommandSlot* cmd, QueryPoolSlot* pool, uint32_t index) {
+    if (cmd == nullptr || pool == nullptr || pool->handle == nullptr) {
+        return false;
     }
-    return false;
+    const uint32_t pool_index = pool->handle->token.index;
+    if (std::find(cmd->query_pool_refs.begin(), cmd->query_pool_refs.end(), pool->handle) ==
+        cmd->query_pool_refs.end()) {
+        cmd->query_pool_refs.push_back(pool->handle);
+        cmd->query_pool_keepalive.push_back(pool->impl);
+    }
+    const QueryPoolUse use{pool->handle, pool_index, pool->active_segment};
+    bool added = false;
+    const bool exists = std::any_of(
+        cmd->query_pool_uses.begin(), cmd->query_pool_uses.end(), [&](const QueryPoolUse& u) {
+            return u.handle == use.handle && u.segment_index == use.segment_index;
+        });
+    if (!exists) {
+        cmd->query_pool_uses.push_back(use);
+        added = true;
+    }
+    if (pool->has_active && pool->active_segment < pool->segments.size()) {
+        const uint32_t segment_base = pool->active_segment * pool->seg_size;
+        if (index >= segment_base && index < segment_base + pool->seg_size) {
+            SegmentState& segment = pool->segments[pool->active_segment];
+            const uint32_t offset = index - segment_base + 1u;
+            if (offset > segment.used_count) {
+                segment.used_count = offset;
+            }
+        }
+    }
+    return added;
 }
 
 bool allocate_timestamp_index(rhi_device* device, CommandSlot* cmd, QueryPoolSlot* pool,
@@ -81,7 +105,7 @@ void write_timestamp_locked(rhi_device* device, CommandSlot* cmd, QueryPoolSlot*
     if (!timestamps_enabled(device)) {
         return;
     }
-    record_pool_index(cmd, static_cast<uint32_t>(pool - device->query_pools.data()));
+    record_pool_index(cmd, pool, index);
     ++cmd->timestamp_writes;
     cmd->impl->write_timestamp(pool->impl.get(), index);
 }
@@ -134,7 +158,7 @@ extern "C" rhi_status_t rhi_query_pool_create_ex(rhi_device_t device, uint32_t c
         }
     }
     if (!reused) {
-        device->query_pools.push_back(QueryPoolSlot{});
+        device->query_pools.emplace_back();
         index = static_cast<uint32_t>(device->query_pools.size() - 1);
     }
     QueryPoolSlot& slot = device->query_pools[index];
@@ -144,6 +168,10 @@ extern "C" rhi_status_t rhi_query_pool_create_ex(rhi_device_t device, uint32_t c
     slot.ring_depth = ring_depth;
     slot.seg_size = capacity / ring_depth;
     slot.segments.assign(ring_depth, SegmentState{});
+    slot.resolved_flags.assign(capacity, 0);
+    slot.bound_queue_index = 0xFFFFFFFFu;
+    slot.bound_queue_generation = 0;
+    slot.handle = make_pool_token(device, index, slot.generation);
     slot.has_active = false;
     slot.active_segment = 0;
     slot.active_frame_index = 0;
@@ -151,7 +179,7 @@ extern "C" rhi_status_t rhi_query_pool_create_ex(rhi_device_t device, uint32_t c
     slot.cursor = 0;
     slot.has_begun = false;
     slot.latest_frame_index = 0;
-    *out = make_pool_token(device, index, slot.generation);
+    *out = slot.handle;
     return RHI_OK;
 }
 
@@ -171,11 +199,15 @@ extern "C" void rhi_query_pool_destroy(rhi_query_pool_t pool) {
         set_last_error(RHI_ERR_STALE_HANDLE, "query pool is stale");
         return;
     }
-    pool->token.alive = false;
+    pool->token.alive.store(false, std::memory_order_release);
     slot->live = false;
     slot->generation = (slot->generation % 0xFFFFFFFFu) + 1u;
+    slot->handle = nullptr;
     slot->impl.reset();
     slot->segments.clear();
+    slot->resolved_flags.clear();
+    slot->bound_queue_index = 0xFFFFFFFFu;
+    slot->bound_queue_generation = 0;
 }
 
 extern "C" rhi_status_t rhi_query_pool_begin_frame(rhi_query_pool_t pool, uint32_t frame_index,
@@ -203,7 +235,8 @@ extern "C" rhi_status_t rhi_query_pool_begin_frame(rhi_query_pool_t pool, uint32
     }
     const uint32_t segment_index = frame_index % slot->ring_depth;
     SegmentState& segment = slot->segments[segment_index];
-    if (segment.state == SegmentState::State::kRecording && validation_enabled(device)) {
+    if (segment.state == SegmentState::State::kRecording ||
+        segment.state == SegmentState::State::kSubmitted) {
         set_last_error(RHI_ERR_NOT_READY,
                        "query pool segment was not resolved before reuse");
         return RHI_ERR_NOT_READY;
@@ -213,6 +246,7 @@ extern "C" rhi_status_t rhi_query_pool_begin_frame(rhi_query_pool_t pool, uint32
     segment.frame_index = frame_index;
     segment.submitted = false;
     segment.reused = reused;
+    segment.used_count = 0;
     const uint32_t base = segment_index * slot->seg_size;
     slot->has_active = true;
     slot->active_segment = segment_index;
@@ -221,6 +255,8 @@ extern "C" rhi_status_t rhi_query_pool_begin_frame(rhi_query_pool_t pool, uint32
     slot->cursor = base;
     slot->has_begun = true;
     slot->latest_frame_index = frame_index;
+    std::fill(slot->resolved_flags.begin() + base,
+              slot->resolved_flags.begin() + base + slot->seg_size, 0);
     slot->impl->reset_segment(base, slot->seg_size);
     *out_base = base;
     return RHI_OK;
@@ -325,12 +361,28 @@ extern "C" rhi_timestamp_readback_t rhi_query_pool_resolve(rhi_query_pool_t pool
         set_last_error(RHI_ERR_OUT_OF_MEMORY, "timestamp readback allocation failed");
         return empty;
     }
+    const uint32_t segment_local_start = start - segment_base;
     for (uint32_t i = 0; i < count; ++i) {
         const bool ready = has_timestamps && backend.available[i] != 0;
         available[i] = ready ? 1 : 0;
         values[i] = ready ? backend.values[i] : 0;
+        if (ready && start + i < slot->resolved_flags.size()) {
+            slot->resolved_flags[start + i] = 1;
+        }
     }
-    segment.state = SegmentState::State::kResolved;
+    bool all_resolved = true;
+    for (uint32_t i = 0; i < segment.used_count; ++i) {
+        const uint32_t flag_index = segment_base + i;
+        if (flag_index >= slot->resolved_flags.size() ||
+            slot->resolved_flags[flag_index] == 0) {
+            all_resolved = false;
+            break;
+        }
+    }
+    (void)segment_local_start;
+    if (all_resolved && (segment.used_count == 0 || segment.used_count <= slot->seg_size)) {
+        segment.state = SegmentState::State::kResolved;
+    }
     rhi_timestamp_readback_t result{};
     result.values = values;
     result.available = available;
@@ -404,11 +456,10 @@ extern "C" void rhi_cmd_write_timestamp(rhi_cmd_t cmd, rhi_query_pool_t pool, ui
                         "timestamp index is outside the active query pool frame segment"));
         return;
     }
-    const uint32_t pool_index = pool->token.index;
     if (index >= pool_slot->cursor) {
         pool_slot->cursor = index + 1;
     }
-    record_pool_index(command, pool_index);
+    record_pool_index(command, pool_slot, index);
     ++command->timestamp_writes;
     command->impl->write_timestamp(pool_slot->impl.get(), index);
 }
@@ -659,7 +710,7 @@ extern "C" void rhi_queue_get_frame_stats(rhi_queue_t queue, uint32_t frame_inde
         set_last_error(RHI_ERR_INVALID_ARGUMENT, "out is null");
         return;
     }
-    if (out->struct_size != sizeof(rhi_frame_stats_t)) {
+    if (out->struct_size < sizeof(rhi_frame_stats_t)) {
         set_last_error(RHI_ERR_INVALID_ARGUMENT, "frame stats struct_size mismatch");
         return;
     }

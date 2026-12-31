@@ -158,6 +158,7 @@ rhi_status_t submit_batch_locked(rhi_device* device, rhi_queue_t queue,
         command_indices.push_back(cmds[i]->token.index);
     }
     BackendTimeline* timeline_impl = nullptr;
+    TimelineSlot* submit_timeline_slot = nullptr;
     if (timeline != nullptr) {
         rhi_device* timeline_device = handle_device_or_null(timeline);
         if (timeline_device != device) {
@@ -171,6 +172,70 @@ rhi_status_t submit_batch_locked(rhi_device* device, rhi_queue_t queue,
             return tcheck == HandleCheck::kNull ? RHI_ERR_INVALID_ARGUMENT : RHI_ERR_STALE_HANDLE;
         }
         timeline_impl = tslot->impl.get();
+        submit_timeline_slot = tslot;
+    }
+
+    // Validate command-list resource references and compute the layout state that will be
+    // committed if the backend submission succeeds.
+    std::vector<uint32_t> staged_layouts(device->resources.size(), 0);
+    std::vector<uint8_t> staged_used(device->resources.size(), 0);
+    for (uint32_t i = 0; i < count; ++i) {
+        CommandSlot& cmd = device->commands[command_indices[i]];
+        for (rhi_resource_t ref : cmd.resource_refs) {
+            ResourceSlot* ref_slot = nullptr;
+            if (ref == nullptr || handle_device_or_null(ref) != device ||
+                check_handle(ref, device->resources, &ref_slot) != HandleCheck::kOk) {
+                set_last_error(RHI_ERR_STALE_HANDLE,
+                               "command list references a stale resource");
+                return RHI_ERR_STALE_HANDLE;
+            }
+        }
+        for (rhi_query_pool_t ref : cmd.query_pool_refs) {
+            QueryPoolSlot* ref_slot = nullptr;
+            if (ref == nullptr || handle_device_or_null(ref) != device ||
+                check_handle(ref, device->query_pools, &ref_slot) != HandleCheck::kOk) {
+                set_last_error(RHI_ERR_STALE_HANDLE,
+                               "command list references a stale query pool");
+                return RHI_ERR_STALE_HANDLE;
+            }
+        }
+        for (const QueryPoolUse& use : cmd.query_pool_uses) {
+            QueryPoolSlot* ref_slot = nullptr;
+            if (use.handle == nullptr || handle_device_or_null(use.handle) != device ||
+                check_handle(use.handle, device->query_pools, &ref_slot) != HandleCheck::kOk) {
+                set_last_error(RHI_ERR_STALE_HANDLE,
+                               "command list references a stale query pool");
+                return RHI_ERR_STALE_HANDLE;
+            }
+            if (ref_slot->bound_queue_index != 0xFFFFFFFFu &&
+                (ref_slot->bound_queue_index != queue->token.index ||
+                 ref_slot->bound_queue_generation != queue_slot->generation)) {
+                set_last_error(RHI_ERR_VALIDATION,
+                               "query pool is already bound to a different queue");
+                return RHI_ERR_VALIDATION;
+            }
+        }
+        for (const CommandLayoutState& state : cmd.layout_states) {
+            if (state.slot_index >= device->resources.size()) {
+                set_last_error(RHI_ERR_STALE_HANDLE, "layout state resource is stale");
+                return RHI_ERR_STALE_HANDLE;
+            }
+            ResourceSlot& slot = device->resources[state.slot_index];
+            if (!slot.live || slot.generation != state.generation) {
+                set_last_error(RHI_ERR_STALE_HANDLE, "layout state resource is stale");
+                return RHI_ERR_STALE_HANDLE;
+            }
+            const uint32_t current =
+                staged_used[state.slot_index] != 0 ? staged_layouts[state.slot_index]
+                                                   : slot.layout;
+            if (current != state.base_layout) {
+                set_last_error(RHI_ERR_VALIDATION,
+                               "resource layout changed after the command list was recorded");
+                return RHI_ERR_VALIDATION;
+            }
+            staged_layouts[state.slot_index] = state.current_layout;
+            staged_used[state.slot_index] = 1;
+        }
     }
 
     const uint64_t submit_start = now_ns();
@@ -181,6 +246,18 @@ rhi_status_t submit_batch_locked(rhi_device* device, rhi_queue_t queue,
         return to_rhi_status(submit_status);
     }
     const uint64_t submit_end = now_ns();
+
+    for (size_t i = 0; i < device->resources.size(); ++i) {
+        if (staged_used[i] != 0 && device->resources[i].live) {
+            device->resources[i].layout = staged_layouts[i];
+        }
+    }
+    if (submit_timeline_slot != nullptr) {
+        submit_timeline_slot->last_queue_index.store(queue->token.index,
+                                                     std::memory_order_relaxed);
+        submit_timeline_slot->last_queue_generation.store(queue_slot->generation,
+                                                          std::memory_order_relaxed);
+    }
 
     uint32_t frame_index = 0;
     const uint32_t last = queue_slot->last_frame_index.load(std::memory_order_relaxed);
@@ -193,14 +270,14 @@ rhi_status_t submit_batch_locked(rhi_device* device, rhi_queue_t queue,
     stats.struct_size = sizeof(rhi_frame_stats_t);
     stats.frame_index = frame_index;
     stats.submit_ns = submit_end >= submit_start ? submit_end - submit_start : 0;
-    stats.wait_ns = device->pending_wait_ns.exchange(0, std::memory_order_relaxed);
+    stats.wait_ns = queue_slot->pending_wait_ns.exchange(0, std::memory_order_relaxed);
     stats.frame_ns = queue_slot->has_submitted && submit_start >= queue_slot->last_submit_ns
                          ? submit_start - queue_slot->last_submit_ns
                          : 0;
     queue_slot->last_submit_ns = submit_start;
     queue_slot->has_submitted = true;
 
-    std::vector<uint32_t> pool_indices;
+    std::vector<QueryPoolUse> pool_indices;
     for (uint32_t i = 0; i < count; ++i) {
         CommandSlot& cmd = device->commands[command_indices[i]];
         cmd.state = CommandSlot::State::kSubmitted;
@@ -215,23 +292,27 @@ rhi_status_t submit_batch_locked(rhi_device* device, rhi_queue_t queue,
         stats.bindless_binds += cmd.bindless_binds;
         stats.markers += cmd.markers;
         stats.timestamp_writes += cmd.timestamp_writes;
-        for (uint32_t pool_index : cmd.query_pool_indices) {
-            if (std::find(pool_indices.begin(), pool_indices.end(), pool_index) ==
-                pool_indices.end()) {
-                pool_indices.push_back(pool_index);
+        for (const QueryPoolUse& use : cmd.query_pool_uses) {
+            const bool duplicate =
+                std::any_of(pool_indices.begin(), pool_indices.end(), [&](const QueryPoolUse& u) {
+                    return u.pool_index == use.pool_index && u.segment_index == use.segment_index;
+                });
+            if (!duplicate) {
+                pool_indices.push_back(use);
             }
         }
     }
-    for (uint32_t pool_index : pool_indices) {
-        if (pool_index >= device->query_pools.size()) {
+    for (const QueryPoolUse& use : pool_indices) {
+        QueryPoolSlot* pool = nullptr;
+        if (use.handle == nullptr ||
+            check_handle(use.handle, device->query_pools, &pool) != HandleCheck::kOk) {
             continue;
         }
-        QueryPoolSlot& pool = device->query_pools[pool_index];
-        if (!pool.live || !pool.has_active || pool.active_segment >= pool.segments.size()) {
-            continue;
+        pool->bound_queue_index = queue->token.index;
+        pool->bound_queue_generation = queue_slot->generation;
+        if (use.segment_index < pool->segments.size()) {
+            pool->segments[use.segment_index].submitted = true;
         }
-        SegmentState& segment = pool.segments[pool.active_segment];
-        segment.submitted = true;
     }
     {
         std::lock_guard stats_lock(queue_slot->stats_mutex);
@@ -240,11 +321,101 @@ rhi_status_t submit_batch_locked(rhi_device* device, rhi_queue_t queue,
         entry.frame_index = frame_index;
         entry.stats = stats;
     }
+    drain_deferred_releases(device);
     clear_last_error();
     return RHI_OK;
 }
 
 }  // namespace
+}  // namespace rookie::rhi
+
+namespace rookie::rhi {
+
+void retain_command_resource(CommandSlot* cmd, rhi_resource_t handle, ResourceSlot& slot) {
+    if (cmd == nullptr || handle == nullptr || !slot.impl) {
+        return;
+    }
+    if (std::find(cmd->resource_refs.begin(), cmd->resource_refs.end(), handle) ==
+        cmd->resource_refs.end()) {
+        cmd->resource_refs.push_back(handle);
+        cmd->resource_keepalive.push_back(slot.impl);
+    }
+}
+
+void clear_command_references(CommandSlot& cmd) {
+    cmd.query_pool_uses.clear();
+    cmd.query_pool_refs.clear();
+    cmd.query_pool_keepalive.clear();
+    cmd.timeline_refs.clear();
+    cmd.timeline_keepalive.clear();
+    cmd.pipeline_refs.clear();
+    cmd.pipeline_keepalive.clear();
+    cmd.resource_refs.clear();
+    cmd.resource_keepalive.clear();
+    cmd.layout_states.clear();
+}
+
+void retain_command_timeline(CommandSlot* cmd, rhi_timeline_t handle, TimelineSlot& slot) {
+    if (cmd == nullptr || handle == nullptr || !slot.impl) {
+        return;
+    }
+    cmd->timeline_keepalive.push_back(slot.impl);
+}
+
+uint32_t command_resource_layout(const CommandSlot* cmd, rhi_resource_t handle,
+                                 const ResourceSlot& slot) {
+    if (cmd != nullptr && handle != nullptr) {
+        for (const CommandLayoutState& state : cmd->layout_states) {
+            if (state.handle == handle) {
+                return state.current_layout;
+            }
+        }
+    }
+    return slot.layout;
+}
+
+bool transition_command_layout(rhi_device* device, CommandSlot* cmd, rhi_resource_t handle,
+                               ResourceSlot* slot, uint32_t new_layout, uint32_t* out_old_layout,
+                               base::Status* out_error) {
+    if (out_old_layout != nullptr) {
+        *out_old_layout = RHI_LAYOUT_UNDEFINED;
+    }
+    if (cmd == nullptr || slot == nullptr || !slot->is_texture) {
+        return true;
+    }
+    if (device == nullptr || handle == nullptr) {
+        if (out_error != nullptr) {
+            *out_error = make_status(RHI_ERR_INVALID_ARGUMENT, "layout transition handle is null");
+        }
+        return false;
+    }
+    const uint32_t index = static_cast<uint32_t>(slot - device->resources.data());
+    CommandLayoutState* state = nullptr;
+    for (CommandLayoutState& candidate : cmd->layout_states) {
+        if (candidate.handle == handle || (candidate.slot_index == index &&
+                                           candidate.generation == slot->generation)) {
+            state = &candidate;
+            candidate.handle = handle;
+            break;
+        }
+    }
+    if (state == nullptr) {
+        CommandLayoutState created{};
+        created.handle = handle;
+        created.slot_index = index;
+        created.generation = slot->generation;
+        created.base_layout = slot->layout;
+        created.current_layout = slot->layout;
+        cmd->layout_states.push_back(created);
+        state = &cmd->layout_states.back();
+    }
+    if (out_old_layout != nullptr) {
+        *out_old_layout = state->current_layout;
+    }
+    state->current_layout = new_layout;
+    return true;
+}
+
 }  // namespace rookie::rhi
 
 extern "C" rhi_queue_t rhi_queue_create(rhi_device_t device, uint32_t queue_type) {
@@ -281,8 +452,9 @@ extern "C" rhi_queue_t rhi_queue_create(rhi_device_t device, uint32_t queue_type
     slot.live = true;
     slot.id = queue_id;
     slot.queue_type = queue_type;
-    slot.impl = std::move(result.value());
+    slot.impl = std::shared_ptr<BackendQueue>(std::move(result.value()));
     slot.last_frame_index.store(0xFFFFFFFFu, std::memory_order_relaxed);
+    slot.pending_wait_ns.store(0, std::memory_order_relaxed);
     slot.last_submit_ns = 0;
     slot.has_submitted = false;
     slot.stats.fill(FrameStatsEntry{});
@@ -300,17 +472,27 @@ extern "C" void rhi_queue_destroy(rhi_queue_t queue) {
         set_last_error(RHI_ERR_STALE_HANDLE, "queue is stale");
         return;
     }
-    std::lock_guard lock(device->mutex);
-    QueueSlot* slot = nullptr;
-    if (check_handle(queue, device->queues, &slot) != HandleCheck::kOk) {
-        set_last_error(RHI_ERR_STALE_HANDLE, "queue is stale");
-        return;
+    std::shared_ptr<BackendQueue> impl;
+    {
+        std::lock_guard lock(device->mutex);
+        QueueSlot* slot = nullptr;
+        if (check_handle(queue, device->queues, &slot) != HandleCheck::kOk) {
+            set_last_error(RHI_ERR_STALE_HANDLE, "queue is stale");
+            return;
+        }
+        impl = slot->impl;
+        queue->token.alive.store(false, std::memory_order_release);
+        slot->live = false;
+        slot->generation = (slot->generation % 0xFFFFFFFFu) + 1u;
+        slot->impl.reset();
     }
-    slot->impl->wait_idle();
-    queue->token.alive = false;
-    slot->live = false;
-    slot->generation = (slot->generation % 0xFFFFFFFFu) + 1u;
-    slot->impl.reset();
+    if (impl != nullptr) {
+        impl->wait_idle();
+    }
+    {
+        std::lock_guard lock(device->mutex);
+        drain_deferred_releases(device);
+    }
 }
 
 extern "C" uint32_t rhi_queue_get_id(rhi_queue_t queue) {
@@ -356,7 +538,7 @@ extern "C" rhi_cmd_t rhi_cmd_create(rhi_device_t device, uint32_t queue_type) {
         }
     }
     if (!reused) {
-        device->commands.push_back(CommandSlot{});
+        device->commands.emplace_back();
         index = static_cast<uint32_t>(device->commands.size() - 1);
     }
     CommandSlot& slot = device->commands[index];
@@ -376,9 +558,7 @@ extern "C" rhi_cmd_t rhi_cmd_create(rhi_device_t device, uint32_t queue_type) {
     slot.bindless_binds = 0;
     slot.markers = 0;
     slot.timestamp_writes = 0;
-    slot.query_pool_indices.clear();
-    slot.timeline_refs.clear();
-    slot.pipeline_refs.clear();
+    clear_command_references(slot);
     slot.in_render = false;
     slot.bound_pipeline = nullptr;
     slot.render_color_format = 0;
@@ -395,34 +575,43 @@ extern "C" void rhi_cmd_destroy(rhi_cmd_t cmd) {
     if (device == nullptr) {
         return;
     }
-    std::lock_guard lock(device->mutex);
-    CommandSlot* slot = nullptr;
-    if (check_handle(cmd, device->commands, &slot) != HandleCheck::kOk) {
-        return;
-    }
-    if (slot->has_last_queue) {
-        // Ensure the command pool is not destroyed while GPU work is still pending.
-        if (slot->last_queue_index < device->queues.size()) {
+    std::shared_ptr<BackendQueue> queue_impl;
+    {
+        std::lock_guard lock(device->mutex);
+        CommandSlot* slot = nullptr;
+        if (check_handle(cmd, device->commands, &slot) != HandleCheck::kOk) {
+            return;
+        }
+        if (slot->has_last_queue && slot->last_queue_index < device->queues.size()) {
             QueueSlot& queue = device->queues[slot->last_queue_index];
-            if (queue.live && queue.generation == slot->last_queue_generation &&
-                queue.impl != nullptr) {
-                queue.impl->poll_completed();
-                if (!queue.impl->is_idle()) {
-                    queue.impl->wait_idle();
-                }
+            if (queue.live && queue.generation == slot->last_queue_generation) {
+                queue_impl = queue.impl;
             }
         }
     }
-    cmd->token.alive = false;
-    slot->live = false;
-    slot->generation = (slot->generation % 0xFFFFFFFFu) + 1u;
-    slot->impl.reset();
-    slot->scope_stack.clear();
-    slot->timeline_refs.clear();
-    slot->pipeline_refs.clear();
-    slot->in_render = false;
-    slot->bound_pipeline = nullptr;
-    slot->render_color_format = 0;
+    if (queue_impl != nullptr) {
+        queue_impl->poll_completed();
+        if (!queue_impl->is_idle()) {
+            queue_impl->wait_idle();
+        }
+    }
+    {
+        std::lock_guard lock(device->mutex);
+        CommandSlot* slot = nullptr;
+        if (check_handle(cmd, device->commands, &slot) != HandleCheck::kOk) {
+            return;
+        }
+        cmd->token.alive.store(false, std::memory_order_release);
+        slot->live = false;
+        slot->generation = (slot->generation % 0xFFFFFFFFu) + 1u;
+        slot->impl.reset();
+        slot->scope_stack.clear();
+        clear_command_references(*slot);
+        slot->in_render = false;
+        slot->bound_pipeline = nullptr;
+        slot->render_color_format = 0;
+        drain_deferred_releases(device);
+    }
 }
 
 extern "C" rhi_status_t rhi_cmd_begin(rhi_cmd_t cmd) {
@@ -465,9 +654,7 @@ extern "C" rhi_status_t rhi_cmd_begin(rhi_cmd_t cmd) {
     slot->bindless_binds = 0;
     slot->markers = 0;
     slot->timestamp_writes = 0;
-    slot->query_pool_indices.clear();
-    slot->timeline_refs.clear();
-    slot->pipeline_refs.clear();
+    clear_command_references(*slot);
     slot->in_render = false;
     slot->bound_pipeline = nullptr;
     slot->render_color_format = 0;
@@ -586,9 +773,7 @@ extern "C" rhi_status_t rhi_cmd_reset(rhi_cmd_t cmd) {
     slot->bindless_binds = 0;
     slot->markers = 0;
     slot->timestamp_writes = 0;
-    slot->query_pool_indices.clear();
-    slot->timeline_refs.clear();
-    slot->pipeline_refs.clear();
+    clear_command_references(*slot);
     slot->in_render = false;
     slot->bound_pipeline = nullptr;
     slot->render_color_format = 0;
@@ -684,7 +869,15 @@ extern "C" void rhi_cmd_wait_timeline(rhi_cmd_t cmd, rhi_timeline_t tl, uint64_t
                         "timeline is invalid"));
         return;
     }
+    if ((device->caps.queue_caps & RHI_QUEUE_CAP_GPU_TIMELINE_WAIT) == 0u) {
+        record_command_error(
+            device, slot,
+            make_status(RHI_ERR_UNSUPPORTED,
+                        "device queues do not support GPU timeline waits; wait on the CPU instead"));
+        return;
+    }
     slot->timeline_refs.push_back(tl);
+    retain_command_timeline(slot, tl, *timeline_slot);
     slot->impl->wait_timeline(timeline_slot->impl.get(), value);
 }
 
@@ -727,6 +920,7 @@ extern "C" void rhi_cmd_signal_timeline(rhi_cmd_t cmd, rhi_timeline_t tl, uint64
         return;
     }
     slot->timeline_refs.push_back(tl);
+    retain_command_timeline(slot, tl, *timeline_slot);
     slot->impl->signal_timeline(timeline_slot->impl.get(), value);
 }
 
@@ -760,7 +954,7 @@ extern "C" void rhi_cmd_barrier_enhanced(rhi_cmd_t cmd, const rhi_barrier_desc_t
     }
     for (uint32_t i = 0; i < count; ++i) {
         const rhi_barrier_desc_t& desc = barriers[i];
-        if (desc.struct_size != sizeof(rhi_barrier_desc_t)) {
+        if (desc.struct_size < sizeof(rhi_barrier_desc_t)) {
             record_command_error(
                 device, slot,
                 make_status(RHI_ERR_INVALID_ARGUMENT, "barrier struct_size mismatch"));
@@ -854,20 +1048,44 @@ extern "C" void rhi_cmd_barrier_enhanced(rhi_cmd_t cmd, const rhi_barrier_desc_t
                             "buffer barrier must use RHI_LAYOUT_UNDEFINED"));
             return;
         }
-        const uint32_t old_layout =
-            resource->is_texture ? resource->layout : static_cast<uint32_t>(RHI_LAYOUT_UNDEFINED);
+        retain_command_resource(slot, desc.resource, *resource);
+        uint32_t old_layout = RHI_LAYOUT_UNDEFINED;
+        if (resource->is_texture) {
+            rookie::base::Status layout_error;
+            if (!transition_command_layout(device, slot, desc.resource, resource, desc.layout,
+                                           &old_layout, &layout_error)) {
+                record_command_error(device, slot, layout_error);
+                return;
+            }
+        }
         op.old_layout = old_layout;
         op.new_layout =
             resource->is_texture ? desc.layout : static_cast<uint32_t>(RHI_LAYOUT_UNDEFINED);
         op.resource_kind = resource->kind;
         op.resource = resource->impl.get();
-        if (resource->is_texture) {
-            resource->layout = desc.layout;
-            if (resource->plane_group != 0u) {
-                for (ResourceSlot& group_member : device->resources) {
-                    if (group_member.live && group_member.is_texture &&
-                        group_member.plane_group == resource->plane_group) {
-                        group_member.layout = desc.layout;
+        if (resource->is_texture && resource->plane_group != 0u) {
+            for (ResourceSlot& group_member : device->resources) {
+                if (group_member.live && group_member.is_texture &&
+                    group_member.plane_group == resource->plane_group &&
+                    &group_member != resource) {
+                    if (group_member.handle == nullptr) {
+                        continue;
+                    }
+                    retain_command_resource(slot, group_member.handle, group_member);
+                    uint32_t member_old = RHI_LAYOUT_UNDEFINED;
+                    rookie::base::Status layout_error;
+                    if (!transition_command_layout(device, slot, group_member.handle,
+                                                   &group_member, desc.layout, &member_old,
+                                                   &layout_error)) {
+                        record_command_error(device, slot, layout_error);
+                        return;
+                    }
+                    if (member_old != old_layout) {
+                        record_command_error(
+                            device, slot,
+                            make_status(RHI_ERR_VALIDATION,
+                                        "plane group layout state diverged before barrier"));
+                        return;
                     }
                 }
             }
@@ -896,7 +1114,7 @@ extern "C" void rhi_cmd_set_bindless_indices(rhi_cmd_t cmd,
         set_last_error(error);
         return;
     }
-    if (desc == nullptr || desc->struct_size != sizeof(rhi_bindless_dispatch_desc_t)) {
+    if (desc == nullptr || desc->struct_size < sizeof(rhi_bindless_dispatch_desc_t)) {
         record_command_error(
             device, slot,
             make_status(RHI_ERR_INVALID_ARGUMENT,
@@ -946,6 +1164,13 @@ extern "C" void rhi_cmd_set_bindless_indices(rhi_cmd_t cmd,
                         "bindless root_constant_offset must be 4-byte aligned"));
         return;
     }
+    if (device->caps.bindless == RHI_BINDLESS_NONE) {
+        record_command_error(
+            device, slot,
+            make_status(RHI_ERR_UNSUPPORTED, "bindless index space is not supported by device"));
+        return;
+    }
+    retain_command_resource(slot, desc->index_buffer, *buffer);
     slot->impl->set_bindless_indices(buffer->impl.get(), desc->index_offset,
                                      desc->root_constant_offset);
     ++slot->bindless_binds;
@@ -992,6 +1217,7 @@ extern "C" void rhi_cmd_bind_texture(rhi_cmd_t cmd, uint32_t slot_index, rhi_res
                                          "bind_texture slot is out of range"));
         return;
     }
+    retain_command_resource(slot, res, *resource);
     slot->impl->bind_texture(slot_index, resource->impl.get());
     ++slot->bindless_binds;
 }
@@ -1037,6 +1263,7 @@ extern "C" void rhi_cmd_bind_sampler(rhi_cmd_t cmd, uint32_t slot_index, rhi_res
                                          "bind_sampler slot is out of range"));
         return;
     }
+    retain_command_resource(slot, sampler, *resource);
     slot->impl->bind_sampler(slot_index, resource->impl.get());
     ++slot->bindless_binds;
 }
@@ -1082,6 +1309,7 @@ extern "C" void rhi_cmd_bind_buffer(rhi_cmd_t cmd, uint32_t slot_index, rhi_reso
                                          "bind_buffer slot is out of range"));
         return;
     }
+    retain_command_resource(slot, res, *resource);
     slot->impl->bind_buffer(slot_index, resource->impl.get());
     ++slot->bindless_binds;
 }
@@ -1243,6 +1471,34 @@ extern "C" void rhi_cmd_execute_indirect(rhi_cmd_t cmd, rhi_resource_t commands_
                 make_status(RHI_ERR_INVALID_ARGUMENT, "indirect count_offset is out of bounds"));
             return;
         }
+    }
+    if (command_type == RHI_INDIRECT_COMMAND_DRAW) {
+        if (!slot->in_render) {
+            record_command_error(device, slot,
+                                 make_status(RHI_ERR_VALIDATION,
+                                             "indirect draw must be recorded inside a render "
+                                             "pass"));
+            return;
+        }
+        if (slot->bound_pipeline == nullptr) {
+            record_command_error(device, slot,
+                                 make_status(RHI_ERR_VALIDATION,
+                                             "indirect draw requires a bound graphics pipeline"));
+            return;
+        }
+        PipelineSlot* pipeline_slot = nullptr;
+        if (check_handle(slot->bound_pipeline, device->pipelines, &pipeline_slot) !=
+                HandleCheck::kOk ||
+            pipeline_slot->is_compute) {
+            record_command_error(device, slot,
+                                 make_status(RHI_ERR_VALIDATION,
+                                             "indirect draw requires a bound graphics pipeline"));
+            return;
+        }
+    }
+    retain_command_resource(slot, commands_buffer, *commands);
+    if (count != nullptr && count_buffer != nullptr) {
+        retain_command_resource(slot, count_buffer, *count);
     }
     const rookie::base::Status indirect_status =
         slot->impl->execute_indirect(commands->impl.get(), commands_offset,

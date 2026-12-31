@@ -37,7 +37,9 @@ constexpr const char* kCacheMagic = "RRHI_HLSL_CACHE_V2";
 //   s (samplers): [64, 96)
 constexpr const char* kDefaultCompileFlags =
     "-spirv -fspv-target-env=vulkan1.3 -O3 "
-    "-fvk-b-shift 96 0 -fvk-t-shift 0 0 -fvk-u-shift 32 0 -fvk-s-shift 64 0";
+    "-fvk-b-shift 96 0 -fvk-t-shift 0 0 -fvk-u-shift 32 0 -fvk-s-shift 64 0 "
+    "-fvk-b-shift 96 1 -fvk-t-shift 0 1 -fvk-u-shift 32 1 -fvk-s-shift 64 1 "
+    "-fvk-b-shift 96 2 -fvk-t-shift 0 2 -fvk-u-shift 32 2 -fvk-s-shift 64 2";
 
 #ifndef RHI_DXC_PACKAGE_VERSION
 #define RHI_DXC_PACKAGE_VERSION "unknown"

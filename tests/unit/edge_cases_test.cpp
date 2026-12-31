@@ -334,4 +334,35 @@ TEST_F(EdgeCaseTest, DescriptorBoundaryAndOverflowValidation) {
     rhi_resource_destroy(buffer);
 }
 
+TEST_F(EdgeCaseTest, AcceptsTrailingStructBytesForForwardCompatibility) {
+    struct ExtendedTextureDesc {
+        rhi_texture_desc_t desc;
+        uint32_t extra_fields[4];
+    };
+    ExtendedTextureDesc extended{};
+    extended.desc = make_texture_desc();
+    extended.desc.struct_size = sizeof(extended);
+    rhi_resource_t texture = rhi_texture_create(device, &extended.desc);
+    ASSERT_NE(texture, nullptr) << last_error_message();
+
+    struct ExtendedResourceInfo {
+        rhi_resource_info_t info;
+        uint32_t extra;
+    };
+    ExtendedResourceInfo info{};
+    info.info.struct_size = sizeof(info);
+    info.extra = 0xA5A5A5A5u;
+    ASSERT_EQ(rhi_resource_get_info(texture, &info.info), RHI_OK) << last_error_message();
+    EXPECT_EQ(info.info.kind, RHI_RESOURCE_TEXTURE);
+    EXPECT_EQ(info.info.width, 16u);
+    EXPECT_EQ(info.extra, 0xA5A5A5A5u);
+    rhi_resource_destroy(texture);
+
+    // A struct smaller than the library's known prefix is still rejected.
+    rhi_buffer_desc_t small = make_buffer_desc();
+    small.struct_size = sizeof(small) - 1;
+    EXPECT_EQ(rhi_buffer_create(device, &small), nullptr);
+    EXPECT_EQ(rhi_get_last_error(nullptr, 0), RHI_ERR_INVALID_ARGUMENT);
+}
+
 }  // namespace

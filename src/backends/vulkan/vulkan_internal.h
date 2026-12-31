@@ -13,7 +13,22 @@
 
 namespace rookie::rhi::vk {
 
+// Bindless descriptor convention (HLSL register spaces):
+//   set 1:  binding 0 = sampled images (t0, space1)
+//           binding 1 = storage buffers (t1, space1)
+//           binding 32 = storage images (u0, space1)
+//           binding 64 = samplers (s0, space1)
+//   set 2:  binding 0 = bindless index buffer (t0, space2)
+constexpr uint32_t kBindlessSetIndex = 1;
+constexpr uint32_t kBindlessIndexSetIndex = 2;
+constexpr uint32_t kBindlessBindingSampledImage = 0;
+constexpr uint32_t kBindlessBindingBuffer = 1;
+constexpr uint32_t kBindlessBindingStorageImage = 32;
+constexpr uint32_t kBindlessBindingSampler = 64;
+constexpr uint32_t kBindlessIndexBinding = 0;
+
 class VulkanDevice;
+class VulkanResource;
 
 struct VulkanMemoryAllocation {
     VkDeviceMemory memory{VK_NULL_HANDLE};
@@ -253,11 +268,16 @@ private:
     void reset_descriptor_pools();
     base::Status materialize_descriptor_set(VulkanPipeline* pipeline,
                                             VkDescriptorSet* out_set);
+    base::Status materialize_bindless_index_set(VkDescriptorSet* out_set);
+    base::Status bind_bindless_sets(VkPipelineBindPoint bind_point);
 
     VulkanDevice* device_;
     uint32_t queue_type_;
     uint32_t family_index_;
     VkCommandPool pool_{VK_NULL_HANDLE};
+    VulkanResource* bindless_index_buffer_{nullptr};
+    uint64_t bindless_index_offset_{0};
+    uint32_t bindless_root_constant_offset_{RHI_BINDLESS_NO_ROOT_CONSTANT};
     VkCommandBuffer cmd_{VK_NULL_HANDLE};
     bool recording_{false};
     bool in_render_{false};
@@ -325,6 +345,7 @@ public:
     [[nodiscard]] bool debug_utils() const { return debug_utils_enabled_; }
     [[nodiscard]] bool host_query_reset() const { return host_query_reset_enabled_; }
     [[nodiscard]] bool dynamic_rendering() const { return dynamic_rendering_enabled_; }
+    [[nodiscard]] bool draw_indirect_count() const { return draw_indirect_count_enabled_; }
     [[nodiscard]] bool external_memory_fd() const { return external_memory_fd_; }
     [[nodiscard]] bool external_semaphore_fd() const { return external_semaphore_fd_; }
     [[nodiscard]] bool external_semaphore_export() const { return external_semaphore_export_; }
@@ -341,6 +362,25 @@ public:
         return import_semaphore_fd_;
     }
 
+    [[nodiscard]] bool bindless_available() const {
+        return bindless_descriptor_set_ != VK_NULL_HANDLE;
+    }
+    [[nodiscard]] VkDescriptorSet bindless_descriptor_set() const {
+        return bindless_descriptor_set_;
+    }
+    [[nodiscard]] VkDescriptorSetLayout bindless_descriptor_set_layout() const {
+        return bindless_descriptor_set_layout_;
+    }
+    [[nodiscard]] VkDescriptorSetLayout index_descriptor_set_layout() const {
+        return index_descriptor_set_layout_;
+    }
+    [[nodiscard]] VkDescriptorSetLayout empty_descriptor_set_layout() const {
+        return empty_descriptor_set_layout_;
+    }
+    [[nodiscard]] uint32_t bindless_limit() const { return bindless_limit_; }
+    base::Status write_bindless_descriptor(uint32_t slot, uint32_t kind,
+                                           VulkanResource* resource);
+
     [[nodiscard]] uint32_t find_memory_type(uint32_t type_bits, uint32_t rhi_memory_type,
                                             uint32_t flags) const;
     base::Result<VulkanMemoryAllocation> allocate_memory(VkMemoryRequirements requirements,
@@ -355,6 +395,8 @@ public:
 private:
     void destroy_partial();
     void probe_capabilities(const rhi_device_desc_t& desc);
+    base::Status create_bindless_resources();
+    void destroy_bindless_resources();
 
     VkInstance instance_{VK_NULL_HANDLE};
     VkPhysicalDevice physical_{VK_NULL_HANDLE};
@@ -374,6 +416,15 @@ private:
     bool draw_indirect_count_enabled_{false};
     bool host_query_reset_enabled_{false};
     bool dynamic_rendering_enabled_{false};
+    bool bindless_eligible_{false};
+    bool bindless_update_after_bind_{false};
+    bool bindless_runtime_array_{false};
+    uint32_t bindless_limit_{0};
+    VkDescriptorSetLayout empty_descriptor_set_layout_{VK_NULL_HANDLE};
+    VkDescriptorSetLayout bindless_descriptor_set_layout_{VK_NULL_HANDLE};
+    VkDescriptorSetLayout index_descriptor_set_layout_{VK_NULL_HANDLE};
+    VkDescriptorPool bindless_descriptor_pool_{VK_NULL_HANDLE};
+    VkDescriptorSet bindless_descriptor_set_{VK_NULL_HANDLE};
     uint32_t api_version_{0};
     BackendDeviceInfo device_info_;
     std::string name_;

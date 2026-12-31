@@ -121,7 +121,7 @@ extern "C" rhi_pipeline_t rhi_pipeline_create(rhi_device_t device, const rhi_pip
         set_last_error(RHI_ERR_INVALID_ARGUMENT, "device is null or destroyed");
         return nullptr;
     }
-    if (desc == nullptr || desc->struct_size != sizeof(rhi_pipeline_desc_t)) {
+    if (desc == nullptr || desc->struct_size < sizeof(rhi_pipeline_desc_t)) {
         set_last_error(RHI_ERR_INVALID_ARGUMENT,
                        "pipeline desc is null or struct_size mismatch");
         return nullptr;
@@ -278,7 +278,7 @@ extern "C" rhi_pipeline_t rhi_compute_pipeline_create(
         set_last_error(RHI_ERR_INVALID_ARGUMENT, "device is null or destroyed");
         return nullptr;
     }
-    if (desc == nullptr || desc->struct_size != sizeof(rhi_compute_pipeline_desc_t)) {
+    if (desc == nullptr || desc->struct_size < sizeof(rhi_compute_pipeline_desc_t)) {
         set_last_error(RHI_ERR_INVALID_ARGUMENT,
                        "compute pipeline desc is null or struct_size mismatch");
         return nullptr;
@@ -423,7 +423,7 @@ extern "C" void rhi_cmd_begin_render(rhi_cmd_t cmd, const rhi_render_target_desc
         }
         return;
     }
-    if (target == nullptr || target->struct_size != sizeof(rhi_render_target_desc_t)) {
+    if (target == nullptr || target->struct_size < sizeof(rhi_render_target_desc_t)) {
         record_command_error(device, slot,
                              make_status(RHI_ERR_INVALID_ARGUMENT,
                                          "render target desc is null or struct_size mismatch"));
@@ -472,13 +472,15 @@ extern "C" void rhi_cmd_begin_render(rhi_cmd_t cmd, const rhi_render_target_desc
                                          "render color_texture format is not color-renderable"));
         return;
     }
-    if (resource->layout != RHI_LAYOUT_COLOR_ATTACHMENT) {
+    if (command_resource_layout(slot, target->color_texture, *resource) !=
+        RHI_LAYOUT_COLOR_ATTACHMENT) {
         record_command_error(
             device, slot,
             make_status(RHI_ERR_VALIDATION,
                         "render color_texture must be in RHI_LAYOUT_COLOR_ATTACHMENT"));
         return;
     }
+    retain_command_resource(slot, target->color_texture, *resource);
     slot->impl->begin_render(resource->impl.get(), target->load_op, target->clear_color,
                              resource->width, resource->height);
     slot->in_render = true;
@@ -581,6 +583,7 @@ extern "C" void rhi_cmd_bind_pipeline(rhi_cmd_t cmd, rhi_pipeline_t pipeline) {
         slot->pipeline_refs.push_back(pipeline);
     }
     slot->bound_pipeline = pipeline;
+    slot->pipeline_keepalive.push_back(pipeline_slot->impl);
     slot->impl->bind_pipeline(pipeline_slot->impl.get());
 }
 
@@ -639,6 +642,7 @@ extern "C" void rhi_cmd_bind_vertex_buffer(rhi_cmd_t cmd, rhi_resource_t buffer,
                                          "vertex buffer offset is out of bounds"));
         return;
     }
+    retain_command_resource(slot, buffer, *resource);
     slot->impl->bind_vertex_buffer(resource->impl.get(), offset);
 }
 
@@ -704,6 +708,7 @@ extern "C" void rhi_cmd_bind_index_buffer(rhi_cmd_t cmd, rhi_resource_t buffer, 
                                          "index buffer offset is out of bounds or misaligned"));
         return;
     }
+    retain_command_resource(slot, buffer, *resource);
     slot->impl->bind_index_buffer(resource->impl.get(), offset, index_type);
 }
 
@@ -979,7 +984,7 @@ extern "C" void rhi_cmd_copy_texture_to_buffer(rhi_cmd_t cmd, rhi_resource_t tex
                         "copy resources must have TRANSFER_SRC/TRANSFER_DST usage"));
         return;
     }
-    if (texture_slot->layout != RHI_LAYOUT_TRANSFER_SRC) {
+    if (command_resource_layout(slot, texture, *texture_slot) != RHI_LAYOUT_TRANSFER_SRC) {
         record_command_error(
             device, slot,
             make_status(RHI_ERR_VALIDATION,
@@ -1004,6 +1009,8 @@ extern "C" void rhi_cmd_copy_texture_to_buffer(rhi_cmd_t cmd, rhi_resource_t tex
                                          "copy buffer_offset or size is out of bounds"));
         return;
     }
+    retain_command_resource(slot, texture, *texture_slot);
+    retain_command_resource(slot, buffer, *buffer_slot);
     slot->impl->copy_texture_to_buffer(texture_slot->impl.get(), buffer_slot->impl.get(),
                                        buffer_offset);
 }

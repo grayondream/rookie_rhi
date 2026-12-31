@@ -363,4 +363,59 @@ TEST_F(PerfTest, FrameStatsCountersAndRingWrap) {
     rhi_queue_destroy(queue);
 }
 
+TEST_F(PerfTest, QueryPoolIsBoundToOneQueueAndPartialResolveKeepsSegmentBusy) {
+    rhi_queue_t queue_a = rhi_queue_create(device, RHI_QUEUE_GRAPHICS);
+    rhi_queue_t queue_b = rhi_queue_create(device, RHI_QUEUE_GRAPHICS);
+    rhi_timeline_t tl = rhi_timeline_create(device, 0);
+    rhi_cmd_t cmd = rhi_cmd_create(device, RHI_QUEUE_GRAPHICS);
+    rhi_query_pool_t pool = nullptr;
+    ASSERT_NE(queue_a, nullptr) << last_error_message();
+    ASSERT_NE(queue_b, nullptr) << last_error_message();
+    ASSERT_NE(tl, nullptr) << last_error_message();
+    ASSERT_NE(cmd, nullptr) << last_error_message();
+    ASSERT_EQ(rhi_query_pool_create_ex(device, 8, 2, &pool), RHI_OK) << last_error_message();
+
+    uint32_t base = 0;
+    ASSERT_EQ(rhi_query_pool_begin_frame(pool, 0, &base), RHI_OK) << last_error_message();
+    ASSERT_EQ(rhi_cmd_begin(cmd), RHI_OK);
+    rhi_cmd_write_timestamp(cmd, pool, base);
+    ASSERT_EQ(rhi_cmd_end(cmd), RHI_OK) << last_error_message();
+    ASSERT_EQ(rhi_queue_submit(queue_a, cmd, tl, 1), RHI_OK) << last_error_message();
+    ASSERT_EQ(rhi_timeline_wait_timeout(tl, 1, 1000000000ull), RHI_OK) << last_error_message();
+    ASSERT_EQ(rhi_cmd_reset(cmd), RHI_OK);
+
+    // The same pool cannot be submitted on a second queue.
+    ASSERT_EQ(rhi_query_pool_begin_frame(pool, 1, &base), RHI_OK) << last_error_message();
+    ASSERT_EQ(rhi_cmd_begin(cmd), RHI_OK);
+    rhi_cmd_write_timestamp(cmd, pool, base);
+    ASSERT_EQ(rhi_cmd_end(cmd), RHI_OK) << last_error_message();
+    EXPECT_EQ(rhi_queue_submit(queue_b, cmd, nullptr, 0), RHI_ERR_VALIDATION);
+    EXPECT_EQ(rhi_get_last_error(nullptr, 0), RHI_ERR_VALIDATION);
+    ASSERT_EQ(rhi_cmd_reset(cmd), RHI_OK);
+    rhi_query_pool_destroy(pool);
+
+    // A partial resolve of a segment with unsubmitted timestamps must not release it.
+    ASSERT_EQ(rhi_query_pool_create_ex(device, 8, 2, &pool), RHI_OK) << last_error_message();
+    ASSERT_EQ(rhi_query_pool_begin_frame(pool, 0, &base), RHI_OK) << last_error_message();
+    ASSERT_EQ(rhi_cmd_begin(cmd), RHI_OK);
+    rhi_cmd_write_timestamp(cmd, pool, base);
+    rhi_cmd_write_timestamp(cmd, pool, base + 1);
+    rhi_cmd_write_timestamp(cmd, pool, base + 2);
+    ASSERT_EQ(rhi_cmd_end(cmd), RHI_OK) << last_error_message();
+    rhi_timestamp_readback_t rb = rhi_query_pool_resolve(pool, base, 1);
+    ASSERT_EQ(rb.count, 1u) << last_error_message();
+    rhi_timestamp_readback_release(rb);
+    uint32_t untouched = 0xDEADBEEFu;
+    EXPECT_EQ(rhi_query_pool_begin_frame(pool, 2, &untouched), RHI_ERR_NOT_READY);
+    EXPECT_EQ(untouched, 0xDEADBEEFu);
+    rhi_query_pool_resolve(pool, base + 1, 2);
+    rhi_query_pool_resolve(pool, base + 2, 1);
+
+    rhi_cmd_destroy(cmd);
+    rhi_query_pool_destroy(pool);
+    rhi_timeline_destroy(tl);
+    rhi_queue_destroy(queue_b);
+    rhi_queue_destroy(queue_a);
+}
+
 }  // namespace

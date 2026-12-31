@@ -254,13 +254,14 @@ TEST(GlBackend, RendersClearTargetAndReadsBackThroughBuffer) {
     rhi_queue_get_frame_stats(queue, frame_index, &stats);
     EXPECT_EQ(stats.markers, 3u);
 
-    // A command timeline wait that is not already satisfied fails instead of deadlocking.
+    // GL queues do not advertise GPU timeline waits; recording the wait is rejected through
+    // the capability contract rather than failing late during submit.
     ASSERT_EQ(rhi_cmd_reset(cmd), RHI_OK);
     ASSERT_EQ(rhi_cmd_begin(cmd), RHI_OK);
     rhi_cmd_wait_timeline(cmd, timeline, 7);
-    ASSERT_EQ(rhi_cmd_end(cmd), RHI_OK);
-    EXPECT_EQ(rhi_queue_submit(queue, cmd, nullptr, 0), RHI_ERR_NOT_READY);
-    EXPECT_EQ(rhi_get_last_error(nullptr, 0), RHI_ERR_NOT_READY);
+    EXPECT_EQ(rhi_cmd_end(cmd), RHI_ERR_UNSUPPORTED);
+    EXPECT_EQ(rhi_get_last_error(nullptr, 0), RHI_ERR_UNSUPPORTED);
+    ASSERT_EQ(rhi_cmd_reset(cmd), RHI_OK);
 
     rhi_timeline_destroy(timeline);
     rhi_cmd_destroy(cmd);

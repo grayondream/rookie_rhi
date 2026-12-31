@@ -29,7 +29,7 @@ extern "C" rhi_shader_t rhi_shader_compile(rhi_device_t device, const rhi_shader
         set_last_error(RHI_ERR_INVALID_ARGUMENT, "device is null or destroyed");
         return nullptr;
     }
-    if (desc == nullptr || desc->struct_size != sizeof(rhi_shader_desc_t)) {
+    if (desc == nullptr || desc->struct_size < sizeof(rhi_shader_desc_t)) {
         set_last_error(RHI_ERR_INVALID_ARGUMENT,
                        "shader desc is null or struct_size mismatch");
         return nullptr;
