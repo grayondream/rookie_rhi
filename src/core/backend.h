@@ -56,6 +56,12 @@ struct BackendBarrierOp {
     uint32_t resource_kind{RHI_RESOURCE_UNKNOWN};
     uint32_t src_queue_family{0xFFFFFFFFu};
     uint32_t dst_queue_family{0xFFFFFFFFu};
+    uint32_t base_mip_level{0};
+    uint32_t level_count{0};
+    uint32_t base_array_layer{0};
+    uint32_t layer_count{0};
+    uint64_t buffer_offset{0};
+    uint64_t buffer_size{0};
     class BackendResource* resource{nullptr};
 };
 

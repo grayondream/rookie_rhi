@@ -698,4 +698,80 @@ TEST(ComputeTest, BindlessComputeSamplesAndWrites) {
     rhi_device_destroy(device);
 }
 
+void run_uniform_buffer_compute_test(uint32_t backend) {
+    rhi_device_desc_t device_desc = make_device_desc(backend);
+    rhi_device_t device = rhi_device_create(&device_desc);
+    ASSERT_NE(device, nullptr) << last_error_message();
+
+    constexpr uint32_t kCount = 64;
+    rhi_buffer_desc_t output_desc = make_buffer_desc(kCount * sizeof(float), RHI_USAGE_STORAGE);
+    rhi_buffer_desc_t ubo_desc = make_buffer_desc(16, RHI_USAGE_UNIFORM);
+    rhi_resource_t output = rhi_buffer_create(device, &output_desc);
+    rhi_resource_t ubo = rhi_buffer_create(device, &ubo_desc);
+    ASSERT_NE(output, nullptr) << last_error_message();
+    ASSERT_NE(ubo, nullptr) << last_error_message();
+
+    void* mapped = nullptr;
+    ASSERT_EQ(rhi_buffer_map(ubo, 0, 16, &mapped), RHI_OK) << last_error_message();
+    auto* params = static_cast<float*>(mapped);
+    params[0] = 3.0F;
+    params[1] = 7.0F;
+    params[2] = 0.0F;
+    params[3] = 0.0F;
+    rhi_buffer_unmap(ubo);
+
+    rhi_compute_pipeline_desc_t pipeline_desc = make_compute_desc("tests/shaders/compute_ubo.hlsl");
+    pipeline_desc.push_constant_size = 0;
+    pipeline_desc.push_constant_stages = 0;
+    rhi_pipeline_t pipeline = rhi_compute_pipeline_create(device, &pipeline_desc);
+    ASSERT_NE(pipeline, nullptr) << last_error_message();
+
+    ComputeQueueCmd queue_cmd = create_compute_queue_cmd(device);
+    rhi_queue_t queue = queue_cmd.queue;
+    ASSERT_NE(queue, nullptr) << last_error_message();
+    rhi_cmd_t cmd = queue_cmd.cmd;
+    ASSERT_NE(cmd, nullptr) << last_error_message();
+    rhi_timeline_t timeline = rhi_timeline_create(device, 0);
+    ASSERT_NE(timeline, nullptr) << last_error_message();
+
+    ASSERT_EQ(rhi_cmd_begin(cmd), RHI_OK) << last_error_message();
+    add_barrier(cmd, ubo, RHI_STAGE_HOST, RHI_ACCESS_HOST_WRITE, RHI_STAGE_COMPUTE_SHADER,
+                RHI_ACCESS_SHADER_READ);
+    rhi_cmd_bind_pipeline(cmd, pipeline);
+    rhi_cmd_bind_buffer(cmd, RHI_BINDING_UBO_SLOT(0), ubo);
+    rhi_cmd_bind_buffer(cmd, RHI_BINDING_UAV_SLOT(0), output);
+    rhi_cmd_dispatch(cmd, 1, 1, 1);
+    add_barrier(cmd, output, RHI_STAGE_COMPUTE_SHADER, RHI_ACCESS_SHADER_WRITE, RHI_STAGE_HOST,
+                RHI_ACCESS_HOST_READ);
+    ASSERT_EQ(rhi_cmd_end(cmd), RHI_OK) << last_error_message();
+    ASSERT_EQ(rhi_queue_submit(queue, cmd, timeline, 1), RHI_OK) << last_error_message();
+    ASSERT_EQ(rhi_timeline_wait_timeout(timeline, 1, 2000000000ull), RHI_OK)
+        << last_error_message();
+
+    ASSERT_EQ(rhi_buffer_map(output, 0, kCount * sizeof(float), &mapped), RHI_OK)
+        << last_error_message();
+    const auto* output_values = static_cast<const float*>(mapped);
+    for (uint32_t i = 0; i < kCount; ++i) {
+        EXPECT_NEAR(output_values[i], static_cast<float>(i) * 3.0F + 7.0F, 1.0e-5F)
+            << "index " << i << " backend " << backend;
+    }
+    rhi_buffer_unmap(output);
+
+    rhi_cmd_destroy(cmd);
+    rhi_timeline_destroy(timeline);
+    rhi_queue_destroy(queue);
+    rhi_pipeline_destroy(pipeline);
+    rhi_resource_destroy(ubo);
+    rhi_resource_destroy(output);
+    rhi_device_destroy(device);
+}
+
+TEST(ComputeTest, VulkanUniformBufferCompute) {
+    run_uniform_buffer_compute_test(RHI_BACKEND_VULKAN);
+}
+
+TEST(ComputeTest, GlUniformBufferCompute) {
+    run_uniform_buffer_compute_test(RHI_BACKEND_GL);
+}
+
 }  // namespace

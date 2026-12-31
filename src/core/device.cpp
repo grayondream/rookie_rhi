@@ -60,6 +60,26 @@ void drain_deferred_releases(rhi_device* device) {
         }
     }
     if (all_idle) {
+        for (DeferredRelease& release : device->deferred_releases) {
+            for (const DeferredBindlessRelease& entry : release.bindless) {
+                if (entry.bindless_slot == 0 ||
+                    entry.bindless_slot >= device->bindless_slots.size() ||
+                    entry.kind < 1 || entry.kind > 4) {
+                    continue;
+                }
+                BindlessSlot& bs = device->bindless_slots[entry.bindless_slot];
+                if (!bs.used || bs.kind != entry.kind) {
+                    continue;
+                }
+                bs.used = false;
+                bs.resource_index = kInvalidIndex;
+                bs.resource_generation = 0;
+                bs.generation = (bs.generation % 255u) + 1u;
+                if (device->bindless_count[entry.kind] > 0) {
+                    --device->bindless_count[entry.kind];
+                }
+            }
+        }
         device->deferred_releases.clear();
         device->deferred_pipelines.clear();
     }

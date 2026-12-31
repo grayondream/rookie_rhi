@@ -580,8 +580,9 @@ void VulkanCommandList::barrier(const BackendBarrierOp& op) {
         buffer_barrier.srcQueueFamilyIndex = op.src_queue_family;
         buffer_barrier.dstQueueFamilyIndex = op.dst_queue_family;
         buffer_barrier.buffer = resource->vk_buffer();
-        buffer_barrier.offset = 0;
-        buffer_barrier.size = VK_WHOLE_SIZE;
+        buffer_barrier.offset = op.buffer_offset;
+        buffer_barrier.size =
+            op.buffer_size == 0 ? VK_WHOLE_SIZE : static_cast<VkDeviceSize>(op.buffer_size);
         dependency.bufferMemoryBarrierCount = 1;
         dependency.pBufferMemoryBarriers = &buffer_barrier;
         vkCmdPipelineBarrier2(cmd_, &dependency);
@@ -600,10 +601,12 @@ void VulkanCommandList::barrier(const BackendBarrierOp& op) {
         image_barrier.dstQueueFamilyIndex = op.dst_queue_family;
         image_barrier.image = resource->vk_image();
         image_barrier.subresourceRange.aspectMask = resource->aspect_mask();
-        image_barrier.subresourceRange.baseMipLevel = 0;
-        image_barrier.subresourceRange.levelCount = VK_REMAINING_MIP_LEVELS;
-        image_barrier.subresourceRange.baseArrayLayer = 0;
-        image_barrier.subresourceRange.layerCount = VK_REMAINING_ARRAY_LAYERS;
+        image_barrier.subresourceRange.baseMipLevel = op.base_mip_level;
+        image_barrier.subresourceRange.levelCount =
+            op.level_count == 0 ? VK_REMAINING_MIP_LEVELS : op.level_count;
+        image_barrier.subresourceRange.baseArrayLayer = op.base_array_layer;
+        image_barrier.subresourceRange.layerCount =
+            op.layer_count == 0 ? VK_REMAINING_ARRAY_LAYERS : op.layer_count;
         dependency.imageMemoryBarrierCount = 1;
         dependency.pImageMemoryBarriers = &image_barrier;
         vkCmdPipelineBarrier2(cmd_, &dependency);

@@ -227,24 +227,40 @@ rookie::base::Status validate_external_desc(rhi_device* device, const rhi_extern
     return rookie::base::Status::success();
 }
 
-void release_bindless_for_slot(rhi_device* device, ResourceSlot& slot, uint32_t slot_index) {
+void release_bindless_entry(rhi_device* device, uint32_t bindless_slot, uint32_t kind,
+                            uint32_t expected_resource_index, bool check_owner) {
+    if (bindless_slot == 0 || bindless_slot >= device->bindless_slots.size() ||
+        kind < 1 || kind > 4) {
+        return;
+    }
+    BindlessSlot& bs = device->bindless_slots[bindless_slot];
+    if (!bs.used || bs.kind != kind) {
+        return;
+    }
+    if (check_owner && bs.resource_index != expected_resource_index) {
+        return;
+    }
+    bs.used = false;
+    bs.resource_index = kInvalidIndex;
+    bs.resource_generation = 0;
+    bs.generation = (bs.generation % 255u) + 1u;
+    if (device->bindless_count[kind] > 0) {
+        --device->bindless_count[kind];
+    }
+}
+
+void release_bindless_for_slot(rhi_device* device, ResourceSlot& slot, uint32_t slot_index,
+                               std::vector<DeferredBindlessRelease>* deferred) {
     for (uint32_t kind = 1; kind <= 4; ++kind) {
         const uint32_t handle = slot.bindless_handles[kind];
         if (handle == RHI_BINDLESS_HANDLE_INVALID) {
             continue;
         }
         const uint32_t bindless_slot = handle >> 12;
-        if (bindless_slot < device->bindless_slots.size()) {
-            BindlessSlot& bs = device->bindless_slots[bindless_slot];
-            if (bs.used && bs.resource_index == slot_index && bs.kind == kind) {
-                bs.used = false;
-                bs.resource_index = kInvalidIndex;
-                bs.resource_generation = 0;
-                bs.generation = (bs.generation % 255u) + 1u;
-                if (device->bindless_count[kind] > 0) {
-                    --device->bindless_count[kind];
-                }
-            }
+        if (deferred != nullptr) {
+            deferred->push_back({bindless_slot, kind});
+        } else {
+            release_bindless_entry(device, bindless_slot, kind, slot_index, true);
         }
         slot.bindless_handles[kind] = RHI_BINDLESS_HANDLE_INVALID;
     }
@@ -258,7 +274,20 @@ void destroy_resource_slot(rhi_device* device, uint32_t slot_index) {
     if (!slot.live) {
         return;
     }
-    release_bindless_for_slot(device, slot, slot_index);
+    bool busy = false;
+    if (slot.impl) {
+        for (QueueSlot& queue : device->queues) {
+            if (queue.live && queue.impl != nullptr) {
+                queue.impl->poll_completed();
+                if (!queue.impl->is_idle()) {
+                    busy = true;
+                    break;
+                }
+            }
+        }
+    }
+    std::vector<DeferredBindlessRelease> deferred_bindless;
+    release_bindless_for_slot(device, slot, slot_index, busy ? &deferred_bindless : nullptr);
     if (slot.alias_memory && slot.memory_index < device->memories.size()) {
         MemorySlot& memory = device->memories[slot.memory_index];
         if (memory.live && memory.alias_count > 0) {
@@ -280,27 +309,26 @@ void destroy_resource_slot(rhi_device* device, uint32_t slot_index) {
     slot.is_buffer = false;
     slot.is_texture = false;
     slot.is_sampler = false;
+    slot.mip_levels = 1;
+    slot.array_layers = 1;
     slot.layout = RHI_LAYOUT_UNDEFINED;
+    slot.subresource_layouts.clear();
     slot.alias_memory = false;
     slot.memory_index = kInvalidIndex;
     slot.memory_offset = 0;
 
     std::shared_ptr<BackendResource> impl = std::move(slot.impl);
     if (!impl) {
+        for (const DeferredBindlessRelease& entry : deferred_bindless) {
+            release_bindless_entry(device, entry.bindless_slot, entry.kind, 0, false);
+        }
         return;
     }
-    bool busy = false;
-    for (QueueSlot& queue : device->queues) {
-        if (queue.live && queue.impl != nullptr) {
-            queue.impl->poll_completed();
-            if (!queue.impl->is_idle()) {
-                busy = true;
-                break;
-            }
-        }
-    }
     if (busy) {
-        device->deferred_releases.push_back({std::move(impl)});
+        DeferredRelease release{};
+        release.resource = std::move(impl);
+        release.bindless = std::move(deferred_bindless);
+        device->deferred_releases.push_back(std::move(release));
     }
 }
 
@@ -376,6 +404,7 @@ extern "C" rhi_resource_t rhi_texture_create(rhi_device_t device, const rhi_text
     slot.usage = desc->usage;
     slot.flags = desc->flags;
     slot.plane_group = desc->plane_group;
+    initialize_resource_subresources(slot, desc->mip_levels, desc->array_layers);
     return handle;
 }
 
@@ -911,6 +940,7 @@ extern "C" rhi_video_frame_t rhi_video_frame_import(rhi_device_t device,
         slot.depth = 1;
         slot.plane_group = plane_group;
         slot.size_bytes = 0;
+        initialize_resource_subresources(slot, 1, 1);
         created.push_back(handle);
     }
     if (failure != RHI_OK) {
@@ -985,6 +1015,7 @@ extern "C" rhi_resource_t rhi_texture_import(rhi_device_t device,
     slot.height = desc->plane.height;
     slot.depth = 1;
     slot.plane_group = 0;
+    initialize_resource_subresources(slot, 1, 1);
     return handle;
 }
 

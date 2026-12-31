@@ -282,7 +282,7 @@ private:
     bool recording_{false};
     bool in_render_{false};
     VulkanPipeline* current_pipeline_{nullptr};
-    std::array<VulkanResource*, 64> bound_buffers_{};
+    std::array<VulkanResource*, RHI_BINDING_UBO_BASE + RHI_BINDING_SLOTS_PER_CLASS> bound_buffers_{};
     std::array<VulkanResource*, 64> bound_textures_{};
     std::array<VulkanResource*, 32> bound_samplers_{};
     std::vector<VkDescriptorPool> descriptor_pools_;

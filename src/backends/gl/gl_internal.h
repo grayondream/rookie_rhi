@@ -333,7 +333,7 @@ public:
     uint32_t cull_mode_{RHI_CULL_NONE};
     std::array<uint8_t, RHI_PIPELINE_PUSH_CONSTANT_MAX_SIZE> push_data_{};
     std::vector<rhi_vertex_attribute_desc_t> attributes_;
-    std::array<int32_t, 64> buffer_bindings_{};
+    std::array<int32_t, RHI_BINDING_UBO_BASE + RHI_BINDING_SLOTS_PER_CLASS> buffer_bindings_{};
     std::array<int32_t, 64> sampled_texture_units_{};
     std::array<int32_t, 64> storage_image_units_{};
     std::array<std::vector<GLuint>, 32> sampler_texture_units_{};

@@ -47,6 +47,27 @@ bool validation_enabled(const rhi_device* device) noexcept {
     return (device->flags & (RHI_DEVICE_DEBUG | RHI_DEVICE_VALIDATION)) != 0u;
 }
 
+uint32_t resource_subresource_layout(const ResourceSlot& slot, uint32_t subresource) {
+    if (subresource < slot.subresource_layouts.size()) {
+        return slot.subresource_layouts[subresource];
+    }
+    return slot.layout;
+}
+
+void refresh_resource_layout(ResourceSlot& slot) {
+    if (!slot.is_texture || slot.subresource_layouts.empty()) {
+        return;
+    }
+    const uint32_t first = slot.subresource_layouts.front();
+    for (uint32_t layout : slot.subresource_layouts) {
+        if (layout != first) {
+            slot.layout = RHI_LAYOUT_UNDEFINED;
+            return;
+        }
+    }
+    slot.layout = first;
+}
+
 rhi_device* command_device(rhi_cmd_t cmd) {
     return handle_device_or_null(cmd);
 }
@@ -175,9 +196,9 @@ rhi_status_t submit_batch_locked(rhi_device* device, rhi_queue_t queue,
         submit_timeline_slot = tslot;
     }
 
-    // Validate command-list resource references and compute the layout state that will be
-    // committed if the backend submission succeeds.
-    std::vector<uint32_t> staged_layouts(device->resources.size(), 0);
+    // Validate command-list resource references and compute the per-subresource layout state
+    // that will be committed if the backend submission succeeds.
+    std::vector<std::vector<uint32_t>> staged_layouts(device->resources.size());
     std::vector<uint8_t> staged_used(device->resources.size(), 0);
     for (uint32_t i = 0; i < count; ++i) {
         CommandSlot& cmd = device->commands[command_indices[i]];
@@ -225,16 +246,30 @@ rhi_status_t submit_batch_locked(rhi_device* device, rhi_queue_t queue,
                 set_last_error(RHI_ERR_STALE_HANDLE, "layout state resource is stale");
                 return RHI_ERR_STALE_HANDLE;
             }
-            const uint32_t current =
-                staged_used[state.slot_index] != 0 ? staged_layouts[state.slot_index]
-                                                   : slot.layout;
-            if (current != state.base_layout) {
+            const uint32_t count_subresources = resource_subresource_count(slot);
+            if (state.base_layouts.size() != count_subresources ||
+                state.current_layouts.size() != count_subresources) {
                 set_last_error(RHI_ERR_VALIDATION,
-                               "resource layout changed after the command list was recorded");
+                               "layout state subresource count does not match resource");
                 return RHI_ERR_VALIDATION;
             }
-            staged_layouts[state.slot_index] = state.current_layout;
-            staged_used[state.slot_index] = 1;
+            std::vector<uint32_t>& staged = staged_layouts[state.slot_index];
+            if (staged_used[state.slot_index] == 0) {
+                staged.resize(count_subresources);
+                for (uint32_t sub = 0; sub < count_subresources; ++sub) {
+                    staged[sub] = resource_subresource_layout(slot, sub);
+                }
+                staged_used[state.slot_index] = 1;
+            }
+            for (uint32_t sub = 0; sub < count_subresources; ++sub) {
+                if (staged[sub] != state.base_layouts[sub]) {
+                    set_last_error(
+                        RHI_ERR_VALIDATION,
+                        "resource layout changed after the command list was recorded");
+                    return RHI_ERR_VALIDATION;
+                }
+                staged[sub] = state.current_layouts[sub];
+            }
         }
     }
 
@@ -249,7 +284,13 @@ rhi_status_t submit_batch_locked(rhi_device* device, rhi_queue_t queue,
 
     for (size_t i = 0; i < device->resources.size(); ++i) {
         if (staged_used[i] != 0 && device->resources[i].live) {
-            device->resources[i].layout = staged_layouts[i];
+            ResourceSlot& slot = device->resources[i];
+            if (slot.is_texture) {
+                slot.subresource_layouts = staged_layouts[i];
+                refresh_resource_layout(slot);
+            } else {
+                slot.layout = staged_layouts[i][0];
+            }
         }
     }
     if (submit_timeline_slot != nullptr) {
@@ -362,21 +403,57 @@ void retain_command_timeline(CommandSlot* cmd, rhi_timeline_t handle, TimelineSl
     cmd->timeline_keepalive.push_back(slot.impl);
 }
 
+uint32_t resource_subresource_count(const ResourceSlot& slot) {
+    if (!slot.is_texture) {
+        return 1;
+    }
+    const uint64_t mips = std::max<uint32_t>(1, slot.mip_levels);
+    const uint64_t layers = std::max<uint32_t>(1, slot.array_layers);
+    const uint64_t count = mips * layers;
+    return static_cast<uint32_t>(std::min<uint64_t>(count, 0xFFFFFFFFu));
+}
+
+void initialize_resource_subresources(ResourceSlot& slot, uint32_t mip_levels,
+                                      uint32_t array_layers) {
+    if (!slot.is_texture) {
+        slot.mip_levels = 1;
+        slot.array_layers = 1;
+        slot.subresource_layouts.clear();
+        slot.layout = RHI_LAYOUT_UNDEFINED;
+        return;
+    }
+    slot.mip_levels = std::max<uint32_t>(1, mip_levels);
+    slot.array_layers = std::max<uint32_t>(1, array_layers);
+    slot.subresource_layouts.assign(resource_subresource_count(slot), RHI_LAYOUT_UNDEFINED);
+    slot.layout = RHI_LAYOUT_UNDEFINED;
+}
+
 uint32_t command_resource_layout(const CommandSlot* cmd, rhi_resource_t handle,
                                  const ResourceSlot& slot) {
     if (cmd != nullptr && handle != nullptr) {
         for (const CommandLayoutState& state : cmd->layout_states) {
             if (state.handle == handle) {
-                return state.current_layout;
+                if (state.current_layouts.empty()) {
+                    return slot.layout;
+                }
+                const uint32_t first = state.current_layouts.front();
+                for (uint32_t layout : state.current_layouts) {
+                    if (layout != first) {
+                        return RHI_LAYOUT_UNDEFINED;
+                    }
+                }
+                return first;
             }
         }
     }
     return slot.layout;
 }
 
-bool transition_command_layout(rhi_device* device, CommandSlot* cmd, rhi_resource_t handle,
-                               ResourceSlot* slot, uint32_t new_layout, uint32_t* out_old_layout,
-                               base::Status* out_error) {
+bool transition_command_layout_range(rhi_device* device, CommandSlot* cmd, rhi_resource_t handle,
+                                     ResourceSlot* slot, uint32_t base_mip, uint32_t level_count,
+                                     uint32_t base_layer, uint32_t layer_count,
+                                     uint32_t new_layout, uint32_t* out_old_layout,
+                                     base::Status* out_error) {
     if (out_old_layout != nullptr) {
         *out_old_layout = RHI_LAYOUT_UNDEFINED;
     }
@@ -399,20 +476,68 @@ bool transition_command_layout(rhi_device* device, CommandSlot* cmd, rhi_resourc
             break;
         }
     }
+    const uint32_t subresource_count = resource_subresource_count(*slot);
+    const uint32_t layers = std::max<uint32_t>(1, slot->array_layers);
     if (state == nullptr) {
         CommandLayoutState created{};
         created.handle = handle;
         created.slot_index = index;
         created.generation = slot->generation;
-        created.base_layout = slot->layout;
-        created.current_layout = slot->layout;
-        cmd->layout_states.push_back(created);
+        created.base_layouts.resize(subresource_count);
+        created.current_layouts.resize(subresource_count);
+        for (uint32_t sub = 0; sub < subresource_count; ++sub) {
+            const uint32_t layout = resource_subresource_layout(*slot, sub);
+            created.base_layouts[sub] = layout;
+            created.current_layouts[sub] = layout;
+        }
+        cmd->layout_states.push_back(std::move(created));
         state = &cmd->layout_states.back();
     }
-    if (out_old_layout != nullptr) {
-        *out_old_layout = state->current_layout;
+    if (state->base_layouts.size() != subresource_count ||
+        state->current_layouts.size() != subresource_count) {
+        if (out_error != nullptr) {
+            *out_error = make_status(RHI_ERR_VALIDATION,
+                                     "layout state subresource count does not match resource");
+        }
+        return false;
     }
-    state->current_layout = new_layout;
+    uint32_t common_old = RHI_LAYOUT_UNDEFINED;
+    bool have_old = false;
+    for (uint32_t mip_offset = 0; mip_offset < level_count; ++mip_offset) {
+        for (uint32_t layer_offset = 0; layer_offset < layer_count; ++layer_offset) {
+            const uint32_t subresource =
+                (base_mip + mip_offset) * layers + (base_layer + layer_offset);
+            if (subresource >= subresource_count) {
+                if (out_error != nullptr) {
+                    *out_error = make_status(RHI_ERR_VALIDATION,
+                                             "barrier subresource range is out of bounds");
+                }
+                return false;
+            }
+            const uint32_t old = state->current_layouts[subresource];
+            if (!have_old) {
+                common_old = old;
+                have_old = true;
+            } else if (old != common_old) {
+                if (out_error != nullptr) {
+                    *out_error = make_status(
+                        RHI_ERR_VALIDATION,
+                        "targeted subresources have diverged layouts; split the barrier by range");
+                }
+                return false;
+            }
+        }
+    }
+    for (uint32_t mip_offset = 0; mip_offset < level_count; ++mip_offset) {
+        for (uint32_t layer_offset = 0; layer_offset < layer_count; ++layer_offset) {
+            const uint32_t subresource =
+                (base_mip + mip_offset) * layers + (base_layer + layer_offset);
+            state->current_layouts[subresource] = new_layout;
+        }
+    }
+    if (out_old_layout != nullptr) {
+        *out_old_layout = common_old;
+    }
     return true;
 }
 
@@ -1048,12 +1173,91 @@ extern "C" void rhi_cmd_barrier_enhanced(rhi_cmd_t cmd, const rhi_barrier_desc_t
                             "buffer barrier must use RHI_LAYOUT_UNDEFINED"));
             return;
         }
+        uint32_t base_mip = 0;
+        uint32_t effective_levels = 0;
+        uint32_t base_layer = 0;
+        uint32_t effective_layers = 0;
+        if (!resource->is_texture) {
+            if (desc.base_mip_level != 0 || desc.level_count != 0 ||
+                desc.base_array_layer != 0 || desc.layer_count != 0) {
+                record_command_error(
+                    device, slot,
+                    make_status(RHI_ERR_INVALID_ARGUMENT,
+                                "buffer barrier must not set mip/array range fields"));
+                return;
+            }
+            if (resource->is_buffer) {
+                if (desc.buffer_offset > resource->size_bytes) {
+                    record_command_error(
+                        device, slot,
+                        make_status(RHI_ERR_INVALID_ARGUMENT,
+                                    "buffer barrier offset is out of bounds"));
+                    return;
+                }
+                const uint64_t remaining = resource->size_bytes - desc.buffer_offset;
+                if (desc.buffer_size != 0 && desc.buffer_size > remaining) {
+                    record_command_error(
+                        device, slot,
+                        make_status(RHI_ERR_INVALID_ARGUMENT,
+                                    "buffer barrier size is out of bounds"));
+                    return;
+                }
+                const uint64_t effective_size =
+                    desc.buffer_size != 0 ? desc.buffer_size : remaining;
+                if (effective_size == 0) {
+                    record_command_error(
+                        device, slot,
+                        make_status(RHI_ERR_INVALID_ARGUMENT,
+                                    "buffer barrier range is empty"));
+                    return;
+                }
+                op.buffer_offset = desc.buffer_offset;
+                op.buffer_size = effective_size;
+            }
+        } else {
+            if (desc.buffer_offset != 0 || desc.buffer_size != 0) {
+                record_command_error(
+                    device, slot,
+                    make_status(RHI_ERR_INVALID_ARGUMENT,
+                                "texture barrier must not set buffer offset/size"));
+                return;
+            }
+            const uint32_t mip_levels = std::max<uint32_t>(1, resource->mip_levels);
+            const uint32_t array_layers = std::max<uint32_t>(1, resource->array_layers);
+            if (desc.base_mip_level >= mip_levels || desc.base_array_layer >= array_layers) {
+                record_command_error(
+                    device, slot,
+                    make_status(RHI_ERR_INVALID_ARGUMENT,
+                                "barrier base mip/layer is out of bounds"));
+                return;
+            }
+            if ((desc.level_count != 0 && desc.level_count > mip_levels - desc.base_mip_level) ||
+                (desc.layer_count != 0 &&
+                 desc.layer_count > array_layers - desc.base_array_layer)) {
+                record_command_error(
+                    device, slot,
+                    make_status(RHI_ERR_INVALID_ARGUMENT,
+                                "barrier mip/layer count is out of bounds"));
+                return;
+            }
+            base_mip = desc.base_mip_level;
+            base_layer = desc.base_array_layer;
+            effective_levels =
+                desc.level_count != 0 ? desc.level_count : mip_levels - base_mip;
+            effective_layers =
+                desc.layer_count != 0 ? desc.layer_count : array_layers - base_layer;
+            op.base_mip_level = base_mip;
+            op.level_count = effective_levels;
+            op.base_array_layer = base_layer;
+            op.layer_count = effective_layers;
+        }
         retain_command_resource(slot, desc.resource, *resource);
         uint32_t old_layout = RHI_LAYOUT_UNDEFINED;
         if (resource->is_texture) {
             rookie::base::Status layout_error;
-            if (!transition_command_layout(device, slot, desc.resource, resource, desc.layout,
-                                           &old_layout, &layout_error)) {
+            if (!transition_command_layout_range(device, slot, desc.resource, resource, base_mip,
+                                                 effective_levels, base_layer, effective_layers,
+                                                 desc.layout, &old_layout, &layout_error)) {
                 record_command_error(device, slot, layout_error);
                 return;
             }
@@ -1074,9 +1278,10 @@ extern "C" void rhi_cmd_barrier_enhanced(rhi_cmd_t cmd, const rhi_barrier_desc_t
                     retain_command_resource(slot, group_member.handle, group_member);
                     uint32_t member_old = RHI_LAYOUT_UNDEFINED;
                     rookie::base::Status layout_error;
-                    if (!transition_command_layout(device, slot, group_member.handle,
-                                                   &group_member, desc.layout, &member_old,
-                                                   &layout_error)) {
+                    if (!transition_command_layout_range(
+                            device, slot, group_member.handle, &group_member, base_mip,
+                            effective_levels, base_layer, effective_layers, desc.layout,
+                            &member_old, &layout_error)) {
                         record_command_error(device, slot, layout_error);
                         return;
                     }
@@ -1303,7 +1508,7 @@ extern "C" void rhi_cmd_bind_buffer(rhi_cmd_t cmd, uint32_t slot_index, rhi_reso
                         "bind_buffer resource must be a live buffer"));
         return;
     }
-    if (slot_index >= RHI_BINDING_UAV_BASE + RHI_BINDING_SLOTS_PER_CLASS) {
+    if (slot_index >= RHI_BINDING_UBO_BASE + RHI_BINDING_SLOTS_PER_CLASS) {
         record_command_error(device, slot,
                              make_status(RHI_ERR_INVALID_ARGUMENT,
                                          "bind_buffer slot is out of range"));

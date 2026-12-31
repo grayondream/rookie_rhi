@@ -90,7 +90,8 @@ GLuint compile_shader(GLenum stage, const std::string& source, std::string* erro
 bool translate_compute_spirv(const uint32_t* words, uint64_t size_bytes, const char* entry_point,
                              GlPipeline* pipeline, uint32_t max_ssbo_bindings,
                              uint32_t max_image_units, uint32_t max_texture_units,
-                             std::string* out_source, std::string* error) {
+                             uint32_t max_ubo_bindings, std::string* out_source,
+                             std::string* error) {
     if (words == nullptr || size_bytes == 0 || (size_bytes % sizeof(uint32_t)) != 0 ||
         pipeline == nullptr || error == nullptr) {
         if (error != nullptr) {
@@ -113,10 +114,6 @@ bool translate_compute_spirv(const uint32_t* words, uint64_t size_bytes, const c
         compiler.set_entry_point(entry, spv::ExecutionModelGLCompute);
 
         const spirv_cross::ShaderResources resources = compiler.get_shader_resources();
-        if (!resources.uniform_buffers.empty()) {
-            *error = "gl: compute uniform buffers are not supported; use push constants";
-            return false;
-        }
         if (!resources.atomic_counters.empty() || !resources.acceleration_structures.empty() ||
             !resources.subpass_inputs.empty() || !resources.shader_record_buffers.empty()) {
             *error = "gl: compute shader uses unsupported descriptor resources";
@@ -138,6 +135,32 @@ bool translate_compute_spirv(const uint32_t* words, uint64_t size_bytes, const c
             pipeline->buffer_bindings_[binding] = static_cast<int32_t>(next_ssbo);
             compiler.set_decoration(resource.id, spv::DecorationBinding, next_ssbo);
             ++next_ssbo;
+        }
+
+        uint32_t next_ubo = 1;  // Binding point 0 is reserved for the push-constant block.
+        for (const auto& resource : resources.uniform_buffers) {
+            const uint32_t binding =
+                compiler.get_decoration(resource.id, spv::DecorationBinding);
+            constexpr uint32_t kUniformBase =
+                RHI_BINDING_UAV_BASE + RHI_BINDING_SLOTS_PER_CLASS +
+                RHI_BINDING_SLOTS_PER_CLASS;
+            if (binding < kUniformBase) {
+                *error = "gl: uniform buffer binding must be compiled in HLSL space0 through RHI";
+                return false;
+            }
+            const uint32_t ubo_slot = binding - kUniformBase;
+            if (ubo_slot >= RHI_BINDING_SLOTS_PER_CLASS) {
+                *error = "gl: uniform buffer binding is out of range";
+                return false;
+            }
+            if (next_ubo >= max_ubo_bindings) {
+                *error = "gl: compute shader exceeds GL_MAX_UNIFORM_BUFFER_BINDINGS";
+                return false;
+            }
+            const uint32_t slot = RHI_BINDING_UBO_BASE + ubo_slot;
+            pipeline->buffer_bindings_[slot] = static_cast<int32_t>(next_ubo);
+            compiler.set_decoration(resource.id, spv::DecorationBinding, next_ubo);
+            ++next_ubo;
         }
 
         uint32_t next_texture = 0;
@@ -388,10 +411,12 @@ base::Result<std::unique_ptr<BackendPipeline>> GlDevice::create_compute_pipeline
     GLint max_ssbo = 0;
     GLint max_images = 0;
     GLint max_textures = 0;
+    GLint max_ubos = 0;
     glGetIntegerv(GL_MAX_SHADER_STORAGE_BUFFER_BINDINGS, &max_ssbo);
     glGetIntegerv(GL_MAX_IMAGE_UNITS, &max_images);
     glGetIntegerv(GL_MAX_COMBINED_TEXTURE_IMAGE_UNITS, &max_textures);
-    if (max_ssbo <= 0 || max_images <= 0 || max_textures <= 0) {
+    glGetIntegerv(GL_MAX_UNIFORM_BUFFER_BINDINGS, &max_ubos);
+    if (max_ssbo <= 0 || max_images <= 0 || max_textures <= 0 || max_ubos <= 1) {
         return make_status(RHI_ERR_UNSUPPORTED, "gl: compute limits are unavailable");
     }
 
@@ -402,7 +427,8 @@ base::Result<std::unique_ptr<BackendPipeline>> GlDevice::create_compute_pipeline
                                  desc.compute_entry_point, pipeline.get(),
                                  static_cast<uint32_t>(max_ssbo),
                                  static_cast<uint32_t>(max_images),
-                                 static_cast<uint32_t>(max_textures), &compute_glsl, &error)) {
+                                 static_cast<uint32_t>(max_textures),
+                                 static_cast<uint32_t>(max_ubos), &compute_glsl, &error)) {
         return make_status(RHI_ERR_VALIDATION, error);
     }
     GLuint shader = compile_shader(GL_COMPUTE_SHADER, compute_glsl, &error);

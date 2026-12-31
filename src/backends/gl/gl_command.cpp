@@ -79,10 +79,10 @@ base::Status check_gl_error(const char* call) {
                        std::string("gl: ") + call + " failed (" + gl_error_name(error) + ")");
 }
 
-base::Status apply_compute_bindings(GlPipeline* pipeline,
-                                    const std::array<GlResource*, 64>& textures,
-                                    const std::array<GlResource*, 32>& samplers,
-                                    const std::array<GlResource*, 64>& buffers) {
+base::Status apply_compute_bindings(
+    GlPipeline* pipeline, const std::array<GlResource*, 64>& textures,
+    const std::array<GlResource*, 32>& samplers,
+    const std::array<GlResource*, RHI_BINDING_UBO_BASE + RHI_BINDING_SLOTS_PER_CLASS>& buffers) {
     if (pipeline == nullptr || !pipeline->is_compute()) {
         return make_status(RHI_ERR_VALIDATION, "gl: dispatch requires a compute pipeline");
     }
@@ -129,6 +129,23 @@ base::Status apply_compute_bindings(GlPipeline* pipeline,
             glBindBufferBase(GL_SHADER_STORAGE_BUFFER, static_cast<GLuint>(binding),
                              buffer->buffer_);
         }
+    }
+    for (uint32_t slot = RHI_BINDING_UBO_BASE;
+         slot < RHI_BINDING_UBO_BASE + RHI_BINDING_SLOTS_PER_CLASS; ++slot) {
+        const int32_t binding = pipeline->buffer_bindings_[slot];
+        if (binding < 0) {
+            continue;
+        }
+        GlResource* buffer = buffers[slot];
+        if (buffer == nullptr || buffer->buffer_ == 0) {
+            return make_status(RHI_ERR_VALIDATION,
+                               "gl: compute uniform buffer binding is not set");
+        }
+        if ((buffer->usage_ & RHI_USAGE_UNIFORM) == 0u) {
+            return make_status(RHI_ERR_VALIDATION,
+                               "gl: compute uniform buffer usage is invalid");
+        }
+        glBindBufferBase(GL_UNIFORM_BUFFER, static_cast<GLuint>(binding), buffer->buffer_);
     }
     for (uint32_t slot = 0; slot < 32; ++slot) {
         if (pipeline->sampler_texture_units_[slot].empty()) {
@@ -441,7 +458,7 @@ base::Status replay_gl_command_list(GlDevice* device, GlCommandList* cmd) {
     uint32_t index_type = RHI_INDEX_TYPE_UINT16;
     bool in_render = false;
     std::array<GlResource*, 64> bound_textures{};
-    std::array<GlResource*, 64> bound_buffers{};
+    std::array<GlResource*, RHI_BINDING_UBO_BASE + RHI_BINDING_SLOTS_PER_CLASS> bound_buffers{};
     std::array<GlResource*, 32> bound_samplers{};
 
     for (const GlCommandList::Command& command : cmd->commands_) {

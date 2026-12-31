@@ -135,11 +135,6 @@ base::Status collect_compute_bindings(const uint32_t* words, uint64_t size_bytes
         const char* entry = entry_point != nullptr ? entry_point : "main";
         compiler.set_entry_point(entry, spv::ExecutionModelGLCompute);
         const spirv_cross::ShaderResources resources = compiler.get_shader_resources();
-        if (!resources.uniform_buffers.empty()) {
-            return make_status(
-                RHI_ERR_UNSUPPORTED,
-                "vulkan: compute uniform buffers are not supported; use push constants");
-        }
         if (!resources.atomic_counters.empty() || !resources.acceleration_structures.empty() ||
             !resources.subpass_inputs.empty() || !resources.shader_record_buffers.empty()) {
             return make_status(RHI_ERR_UNSUPPORTED,
@@ -186,6 +181,20 @@ base::Status collect_compute_bindings(const uint32_t* words, uint64_t size_bytes
                     return make_status(RHI_ERR_VALIDATION,
                                        "vulkan: compute sampler binding is out of range");
                 }
+            } else if (type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER) {
+                constexpr uint32_t kUniformBase =
+                    RHI_BINDING_UAV_BASE + RHI_BINDING_SLOTS_PER_CLASS +
+                    RHI_BINDING_SLOTS_PER_CLASS;
+                if (binding < kUniformBase) {
+                    return make_status(
+                        RHI_ERR_VALIDATION,
+                        "vulkan: uniform buffer binding must be compiled in HLSL space0 through RHI");
+                }
+                slot = binding - kUniformBase + RHI_BINDING_UBO_BASE;
+                if (slot >= RHI_BINDING_UBO_BASE + RHI_BINDING_SLOTS_PER_CLASS) {
+                    return make_status(RHI_ERR_VALIDATION,
+                                       "vulkan: compute uniform buffer binding is out of range");
+                }
             } else if (slot >= RHI_BINDING_UAV_BASE + RHI_BINDING_SLOTS_PER_CLASS) {
                 return make_status(RHI_ERR_VALIDATION,
                                    "vulkan: compute resource binding is out of range");
@@ -195,6 +204,13 @@ base::Status collect_compute_bindings(const uint32_t* words, uint64_t size_bytes
         };
 
         constexpr uint32_t kSamplerBase = RHI_BINDING_UAV_BASE + RHI_BINDING_SLOTS_PER_CLASS;
+        for (const auto& resource : resources.uniform_buffers) {
+            const base::Status status =
+                add_resource(resource, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, kSamplerBase);
+            if (!status.ok()) {
+                return status;
+            }
+        }
         for (const auto& resource : resources.storage_buffers) {
             const base::Status status =
                 add_resource(resource, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, kSamplerBase);

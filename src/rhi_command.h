@@ -92,6 +92,15 @@ typedef struct rhi_barrier_desc_t {
     rhi_resource_t resource;
     uint32_t src_queue;
     uint32_t dst_queue;
+    /* Optional subresource/range selection; zero-initialized = whole resource.
+     * level_count / layer_count == 0 means "remaining to the end".
+     * buffer_size == 0 means "remaining from buffer_offset". */
+    uint32_t base_mip_level;
+    uint32_t level_count;
+    uint32_t base_array_layer;
+    uint32_t layer_count;
+    uint64_t buffer_offset;
+    uint64_t buffer_size;
 } rhi_barrier_desc_t;
 
 RHI_API void rhi_cmd_barrier_enhanced(rhi_cmd_t cmd, const rhi_barrier_desc_t* barriers, uint32_t count);
@@ -111,13 +120,16 @@ RHI_API void rhi_cmd_set_bindless_indices(rhi_cmd_t cmd, const rhi_bindless_disp
 /* Direct binding slot encoding for non-bindless paths (including compute):
  *   SRV class (HLSL t registers):  slots [0, 32)   sampled textures / readonly buffers
  *   UAV class (HLSL u registers):  slots [32, 64)  storage textures / read-write buffers
+ *   UBO class (HLSL b registers):  slots [64, 96)  uniform buffers
  *   Sampler class (HLSL s registers): slots [0, 32)
  * The macros below are the intended way to build slots from HLSL register indices. */
 #define RHI_BINDING_SLOTS_PER_CLASS 32u
 #define RHI_BINDING_SRV_BASE 0u
 #define RHI_BINDING_UAV_BASE 32u
+#define RHI_BINDING_UBO_BASE 64u
 #define RHI_BINDING_SRV_SLOT(slot) (RHI_BINDING_SRV_BASE + (slot))
 #define RHI_BINDING_UAV_SLOT(slot) (RHI_BINDING_UAV_BASE + (slot))
+#define RHI_BINDING_UBO_SLOT(slot) (RHI_BINDING_UBO_BASE + (slot))
 
 RHI_API void rhi_cmd_bind_texture(rhi_cmd_t cmd, uint32_t slot, rhi_resource_t res);
 RHI_API void rhi_cmd_bind_sampler(rhi_cmd_t cmd, uint32_t slot, rhi_resource_t sampler);

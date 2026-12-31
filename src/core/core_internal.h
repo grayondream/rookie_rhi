@@ -102,7 +102,10 @@ struct ResourceSlot {
     bool is_buffer{false};
     bool is_texture{false};
     bool is_sampler{false};
+    uint32_t mip_levels{1};
+    uint32_t array_layers{1};
     uint32_t layout{RHI_LAYOUT_UNDEFINED};
+    std::vector<uint32_t> subresource_layouts;
     uint32_t bindless_handles[5]{};
     bool alias_memory{false};
     uint32_t memory_index{kInvalidIndex};
@@ -199,8 +202,8 @@ struct CommandLayoutState {
     rhi_resource_t handle{nullptr};
     uint32_t slot_index{0xFFFFFFFFu};
     uint32_t generation{0};
-    uint32_t base_layout{0};
-    uint32_t current_layout{0};
+    std::vector<uint32_t> base_layouts;
+    std::vector<uint32_t> current_layouts;
 };
 
 struct QueryPoolUse {
@@ -254,8 +257,14 @@ struct VideoFrameSlot {
     rhi_video_frame_info_t info{};
 };
 
+struct DeferredBindlessRelease {
+    uint32_t bindless_slot{0};
+    uint32_t kind{0};
+};
+
 struct DeferredRelease {
     std::shared_ptr<BackendResource> resource;
+    std::vector<DeferredBindlessRelease> bindless;
 };
 
 struct ShaderSlot {
@@ -394,8 +403,12 @@ void retain_command_resource(CommandSlot* cmd, rhi_resource_t handle, ResourceSl
 void retain_command_timeline(CommandSlot* cmd, rhi_timeline_t handle, TimelineSlot& slot);
 uint32_t command_resource_layout(const CommandSlot* cmd, rhi_resource_t handle,
                                  const ResourceSlot& slot);
-bool transition_command_layout(rhi_device* device, CommandSlot* cmd, rhi_resource_t handle,
-                               ResourceSlot* slot, uint32_t new_layout, uint32_t* out_old_layout,
-                               base::Status* out_error);
+uint32_t resource_subresource_count(const ResourceSlot& slot);
+void initialize_resource_subresources(ResourceSlot& slot, uint32_t mip_levels, uint32_t array_layers);
+bool transition_command_layout_range(rhi_device* device, CommandSlot* cmd, rhi_resource_t handle,
+                                     ResourceSlot* slot, uint32_t base_mip, uint32_t level_count,
+                                     uint32_t base_layer, uint32_t layer_count,
+                                     uint32_t new_layout, uint32_t* out_old_layout,
+                                     base::Status* out_error);
 
 }  // namespace rookie::rhi

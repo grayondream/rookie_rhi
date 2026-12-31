@@ -405,6 +405,109 @@ TEST_F(RenderTest, LayoutIsCommittedAtSubmitAndConflictingRecordingsAreRejected)
     rhi_resource_destroy(target);
 }
 
+TEST_F(RenderTest, SubresourceAndBufferBarrierRangesAreTrackedAndValidated) {
+    rhi_texture_desc_t tex_desc = make_color_target_desc();
+    tex_desc.mip_levels = 2;
+    tex_desc.array_layers = 2;
+    rhi_resource_t target = rhi_texture_create(device, &tex_desc);
+    ASSERT_NE(target, nullptr) << last_error_message();
+
+    rhi_buffer_desc_t buf_desc{};
+    buf_desc.struct_size = sizeof(buf_desc);
+    buf_desc.size = 64;
+    buf_desc.usage = RHI_USAGE_TRANSFER_DST;
+    buf_desc.memory_type = RHI_MEMORY_HOST_VISIBLE;
+    rhi_resource_t buffer = rhi_buffer_create(device, &buf_desc);
+    ASSERT_NE(buffer, nullptr) << last_error_message();
+
+    rhi_queue_t queue = rhi_queue_create(device, RHI_QUEUE_GRAPHICS);
+    rhi_timeline_t tl = rhi_timeline_create(device, 0);
+    rhi_cmd_t cmd = rhi_cmd_create(device, RHI_QUEUE_GRAPHICS);
+    ASSERT_NE(queue, nullptr);
+    ASSERT_NE(tl, nullptr);
+    ASSERT_NE(cmd, nullptr);
+
+    rhi_barrier_desc_t barrier{};
+    barrier.struct_size = sizeof(barrier);
+    barrier.before_stage_mask = RHI_STAGE_TOP_OF_PIPE;
+    barrier.after_stage_mask = RHI_STAGE_TRANSFER;
+    barrier.after_access_mask = RHI_ACCESS_TRANSFER_WRITE;
+    barrier.resource = target;
+    barrier.layout = RHI_LAYOUT_TRANSFER_SRC;
+    barrier.base_mip_level = 0;
+    barrier.level_count = 1;
+    barrier.base_array_layer = 0;
+    barrier.layer_count = 1;
+
+    ASSERT_EQ(rhi_cmd_begin(cmd), RHI_OK);
+    rhi_cmd_barrier_enhanced(cmd, &barrier, 1);
+    ASSERT_EQ(rhi_cmd_end(cmd), RHI_OK) << last_error_message();
+    ASSERT_EQ(rhi_queue_submit(queue, cmd, tl, 1), RHI_OK) << last_error_message();
+    ASSERT_EQ(rhi_timeline_wait_timeout(tl, 1, 1000000000ull), RHI_OK) << last_error_message();
+    ASSERT_EQ(rhi_cmd_reset(cmd), RHI_OK);
+
+    // A whole-resource barrier cannot cover subresources that diverged.
+    barrier.base_mip_level = 0;
+    barrier.level_count = 0;
+    barrier.base_array_layer = 0;
+    barrier.layer_count = 0;
+    ASSERT_EQ(rhi_cmd_begin(cmd), RHI_OK);
+    rhi_cmd_barrier_enhanced(cmd, &barrier, 1);
+    EXPECT_EQ(rhi_cmd_end(cmd), RHI_ERR_VALIDATION);
+    EXPECT_NE(last_error_message().find("diverged"), std::string::npos);
+    ASSERT_EQ(rhi_cmd_reset(cmd), RHI_OK);
+
+    // Complete the remaining subresources with separate ranges, then a full barrier succeeds.
+    ASSERT_EQ(rhi_cmd_begin(cmd), RHI_OK);
+    barrier.base_mip_level = 1;
+    barrier.level_count = 0;
+    barrier.base_array_layer = 0;
+    barrier.layer_count = 0;
+    rhi_cmd_barrier_enhanced(cmd, &barrier, 1);
+    barrier.base_mip_level = 0;
+    barrier.level_count = 1;
+    barrier.base_array_layer = 1;
+    barrier.layer_count = 1;
+    rhi_cmd_barrier_enhanced(cmd, &barrier, 1);
+    barrier.base_mip_level = 0;
+    barrier.level_count = 0;
+    barrier.base_array_layer = 0;
+    barrier.layer_count = 0;
+    rhi_cmd_barrier_enhanced(cmd, &barrier, 1);
+    ASSERT_EQ(rhi_cmd_end(cmd), RHI_OK) << last_error_message();
+    ASSERT_EQ(rhi_queue_submit(queue, cmd, tl, 2), RHI_OK) << last_error_message();
+    ASSERT_EQ(rhi_timeline_wait_timeout(tl, 2, 1000000000ull), RHI_OK) << last_error_message();
+    ASSERT_EQ(rhi_cmd_reset(cmd), RHI_OK);
+
+    // Buffer barriers honor byte offset/size and reject out-of-range spans.
+    rhi_barrier_desc_t buffer_barrier{};
+    buffer_barrier.struct_size = sizeof(buffer_barrier);
+    buffer_barrier.before_stage_mask = RHI_STAGE_TOP_OF_PIPE;
+    buffer_barrier.after_stage_mask = RHI_STAGE_TRANSFER;
+    buffer_barrier.after_access_mask = RHI_ACCESS_TRANSFER_WRITE;
+    buffer_barrier.resource = buffer;
+    buffer_barrier.buffer_offset = 8;
+    buffer_barrier.buffer_size = 16;
+    ASSERT_EQ(rhi_cmd_begin(cmd), RHI_OK);
+    rhi_cmd_barrier_enhanced(cmd, &buffer_barrier, 1);
+    ASSERT_EQ(rhi_cmd_end(cmd), RHI_OK) << last_error_message();
+    ASSERT_EQ(rhi_queue_submit(queue, cmd, tl, 3), RHI_OK) << last_error_message();
+    ASSERT_EQ(rhi_timeline_wait_timeout(tl, 3, 1000000000ull), RHI_OK) << last_error_message();
+    ASSERT_EQ(rhi_cmd_reset(cmd), RHI_OK);
+
+    buffer_barrier.buffer_offset = 60;
+    buffer_barrier.buffer_size = 16;
+    ASSERT_EQ(rhi_cmd_begin(cmd), RHI_OK);
+    rhi_cmd_barrier_enhanced(cmd, &buffer_barrier, 1);
+    EXPECT_EQ(rhi_cmd_end(cmd), RHI_ERR_INVALID_ARGUMENT);
+
+    rhi_timeline_destroy(tl);
+    rhi_cmd_destroy(cmd);
+    rhi_queue_destroy(queue);
+    rhi_resource_destroy(buffer);
+    rhi_resource_destroy(target);
+}
+
 TEST_F(RenderTest, ResourceDestroyedAfterSubmitStaysAliveUntilCompletion) {
     rhi_texture_desc_t tex_desc = make_color_target_desc();
     rhi_resource_t target = rhi_texture_create(device, &tex_desc);
