@@ -65,6 +65,39 @@ VkFormat to_vk_color_format(uint32_t format) {
     }
 }
 
+VkFormat to_vk_depth_format(uint32_t format) {
+    switch (format) {
+        case RHI_FORMAT_D32_FLOAT:
+            return VK_FORMAT_D32_SFLOAT;
+        case RHI_FORMAT_D24_UNORM_S8_UINT:
+            return VK_FORMAT_D24_UNORM_S8_UINT;
+        default:
+            return VK_FORMAT_UNDEFINED;
+    }
+}
+
+VkCompareOp to_vk_compare_op(uint32_t op) {
+    switch (op) {
+        case RHI_COMPARE_NEVER:
+            return VK_COMPARE_OP_NEVER;
+        case RHI_COMPARE_LESS:
+            return VK_COMPARE_OP_LESS;
+        case RHI_COMPARE_EQUAL:
+            return VK_COMPARE_OP_EQUAL;
+        case RHI_COMPARE_LESS_EQUAL:
+            return VK_COMPARE_OP_LESS_OR_EQUAL;
+        case RHI_COMPARE_GREATER:
+            return VK_COMPARE_OP_GREATER;
+        case RHI_COMPARE_NOT_EQUAL:
+            return VK_COMPARE_OP_NOT_EQUAL;
+        case RHI_COMPARE_GREATER_EQUAL:
+            return VK_COMPARE_OP_GREATER_OR_EQUAL;
+        case RHI_COMPARE_ALWAYS:
+        default:
+            return VK_COMPARE_OP_ALWAYS;
+    }
+}
+
 VkFormat to_vk_vertex_format(uint32_t format) {
     switch (format) {
         case RHI_VERTEX_FORMAT_FLOAT2:
@@ -310,6 +343,14 @@ base::Result<std::unique_ptr<BackendPipeline>> VulkanDevice::create_pipeline(
         return make_status(RHI_ERR_UNSUPPORTED,
                            "vulkan: unsupported pipeline color_format");
     }
+    VkFormat depth_format = VK_FORMAT_UNDEFINED;
+    if (desc.depth_format != 0) {
+        depth_format = to_vk_depth_format(desc.depth_format);
+        if (depth_format == VK_FORMAT_UNDEFINED) {
+            return make_status(RHI_ERR_UNSUPPORTED,
+                               "vulkan: unsupported pipeline depth_format");
+        }
+    }
 
     auto vertex_module = create_shader_module(device_, desc.vertex_spirv,
                                               desc.vertex_spirv_size);
@@ -431,6 +472,20 @@ base::Result<std::unique_ptr<BackendPipeline>> VulkanDevice::create_pipeline(
     rendering_info.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO;
     rendering_info.colorAttachmentCount = 1;
     rendering_info.pColorAttachmentFormats = &color_format;
+    rendering_info.depthAttachmentFormat = depth_format;
+    if (depth_format == VK_FORMAT_D24_UNORM_S8_UINT) {
+        rendering_info.stencilAttachmentFormat = depth_format;
+    }
+
+    VkPipelineDepthStencilStateCreateInfo depth_stencil{};
+    depth_stencil.sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO;
+    depth_stencil.depthTestEnable = desc.depth_test_enable != 0u ? VK_TRUE : VK_FALSE;
+    depth_stencil.depthWriteEnable = desc.depth_write_enable != 0u ? VK_TRUE : VK_FALSE;
+    depth_stencil.depthCompareOp = to_vk_compare_op(desc.depth_compare_op);
+    depth_stencil.depthBoundsTestEnable = VK_FALSE;
+    depth_stencil.stencilTestEnable = VK_FALSE;
+    depth_stencil.minDepthBounds = 0.0f;
+    depth_stencil.maxDepthBounds = 1.0f;
 
     VkGraphicsPipelineCreateInfo pipeline_info{};
     pipeline_info.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
@@ -442,6 +497,7 @@ base::Result<std::unique_ptr<BackendPipeline>> VulkanDevice::create_pipeline(
     pipeline_info.pViewportState = &viewport_state;
     pipeline_info.pRasterizationState = &rasterization;
     pipeline_info.pMultisampleState = &multisample;
+    pipeline_info.pDepthStencilState = &depth_stencil;
     pipeline_info.pColorBlendState = &color_blend;
     pipeline_info.pDynamicState = &dynamic_state;
     pipeline_info.layout = layout;

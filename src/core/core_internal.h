@@ -194,8 +194,14 @@ struct PipelineSlot {
     std::shared_ptr<BackendPipeline> impl;
     bool is_compute{false};
     uint32_t color_format{0};
+    uint32_t depth_format{0};
     uint32_t push_constant_size{0};
     uint32_t push_constant_stages{0};
+    uint32_t reflect_bindless_texture_count{0};
+    uint32_t reflect_bindless_sampler_count{0};
+    uint32_t reflect_bindless_buffer_count{0};
+    uint32_t reflect_bindless_storage_count{0};
+    uint32_t reflect_flags{0};
 };
 
 struct CommandLayoutState {
@@ -244,6 +250,7 @@ struct CommandSlot {
     bool in_render{false};
     rhi_pipeline_t bound_pipeline{nullptr};
     uint32_t render_color_format{0};
+    uint32_t render_depth_format{0};
     bool has_last_queue{false};
     uint32_t last_queue_index{0};
     uint32_t last_queue_generation{0};
@@ -276,6 +283,8 @@ struct ShaderSlot {
     std::string cache_path;
     std::string compiler_version;
 };
+
+
 
 }  // namespace rookie::rhi
 
@@ -313,6 +322,7 @@ struct rhi_device {
     uint32_t next_plane_group{1};
     std::vector<rookie::rhi::DeferredRelease> deferred_releases;
     std::vector<std::shared_ptr<rookie::rhi::BackendPipeline>> deferred_pipelines;
+    std::vector<std::shared_ptr<rookie::rhi::BackendTimeline>> deferred_timelines;
     std::mutex mutex;
 };
 

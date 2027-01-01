@@ -761,8 +761,11 @@ void VulkanCommandList::marker_msg(const char* msg, uint32_t color) {
     device_->cmd_insert_label()(cmd_, &label);
 }
 
-void VulkanCommandList::begin_render(BackendResource* color_texture, uint32_t load_op,
-                                     const float clear_color[4], uint32_t width, uint32_t height) {
+void VulkanCommandList::begin_render(BackendResource* color_texture,
+                                     BackendResource* depth_texture, uint32_t load_op,
+                                     const float clear_color[4], uint32_t depth_load_op,
+                                     float clear_depth, uint32_t clear_stencil, uint32_t width,
+                                     uint32_t height) {
     if (!recording_ || cmd_ == VK_NULL_HANDLE || color_texture == nullptr) {
         return;
     }
@@ -782,6 +785,26 @@ void VulkanCommandList::begin_render(BackendResource* color_texture, uint32_t lo
     attachment.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
     attachment.clearValue = clear;
 
+    VkRenderingAttachmentInfo depth_attachment{};
+    const bool has_depth = depth_texture != nullptr;
+    bool has_stencil = false;
+    if (has_depth) {
+        auto* depth = static_cast<VulkanResource*>(depth_texture);
+        VkClearValue depth_clear{};
+        depth_clear.depthStencil.depth = clear_depth;
+        depth_clear.depthStencil.stencil = clear_stencil;
+        depth_attachment.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+        depth_attachment.imageView = depth->vk_image_view();
+        depth_attachment.imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+        depth_attachment.loadOp = depth_load_op == RHI_LOAD_OP_CLEAR
+                                      ? VK_ATTACHMENT_LOAD_OP_CLEAR
+                                      : VK_ATTACHMENT_LOAD_OP_LOAD;
+        depth_attachment.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        depth_attachment.clearValue = depth_clear;
+        has_stencil = depth->vk_format() == VK_FORMAT_D24_UNORM_S8_UINT ||
+                      depth->vk_format() == VK_FORMAT_D32_SFLOAT_S8_UINT;
+    }
+
     VkRenderingInfo rendering{};
     rendering.sType = VK_STRUCTURE_TYPE_RENDERING_INFO;
     rendering.renderArea.offset = {0, 0};
@@ -789,6 +812,12 @@ void VulkanCommandList::begin_render(BackendResource* color_texture, uint32_t lo
     rendering.layerCount = 1;
     rendering.colorAttachmentCount = 1;
     rendering.pColorAttachments = &attachment;
+    if (has_depth) {
+        rendering.pDepthAttachment = &depth_attachment;
+        if (has_stencil) {
+            rendering.pStencilAttachment = &depth_attachment;
+        }
+    }
     vkCmdBeginRendering(cmd_, &rendering);
 
     VkViewport viewport{};
@@ -814,6 +843,30 @@ void VulkanCommandList::end_render() {
     vkCmdEndRendering(cmd_);
     in_render_ = false;
     current_pipeline_ = nullptr;
+}
+
+void VulkanCommandList::set_viewport(const rhi_viewport_t& viewport) {
+    if (!recording_ || cmd_ == VK_NULL_HANDLE || !in_render_) {
+        return;
+    }
+    VkViewport vk_viewport{};
+    vk_viewport.x = viewport.x;
+    vk_viewport.y = viewport.y;
+    vk_viewport.width = viewport.width;
+    vk_viewport.height = viewport.height;
+    vk_viewport.minDepth = viewport.min_depth;
+    vk_viewport.maxDepth = viewport.max_depth;
+    vkCmdSetViewport(cmd_, 0, 1, &vk_viewport);
+}
+
+void VulkanCommandList::set_scissor(const rhi_scissor_t& scissor) {
+    if (!recording_ || cmd_ == VK_NULL_HANDLE || !in_render_) {
+        return;
+    }
+    VkRect2D vk_scissor{};
+    vk_scissor.offset = {scissor.x, scissor.y};
+    vk_scissor.extent = {scissor.width, scissor.height};
+    vkCmdSetScissor(cmd_, 0, 1, &vk_scissor);
 }
 
 void VulkanCommandList::bind_pipeline(BackendPipeline* pipeline) {
@@ -924,7 +977,7 @@ void VulkanCommandList::copy_texture_to_buffer(BackendResource* texture, Backend
     region.bufferOffset = static_cast<VkDeviceSize>(buffer_offset);
     region.bufferRowLength = 0;
     region.bufferImageHeight = 0;
-    region.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    region.imageSubresource.aspectMask = vk_texture->aspect_mask();
     region.imageSubresource.mipLevel = 0;
     region.imageSubresource.baseArrayLayer = 0;
     region.imageSubresource.layerCount = 1;

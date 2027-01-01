@@ -66,6 +66,28 @@ bool bind_vao_for_draw(GlResource* vertex_buffer, uint64_t vertex_offset, GlPipe
     return true;
 }
 
+GLenum to_gl_compare_op(uint32_t op) {
+    switch (op) {
+        case RHI_COMPARE_NEVER:
+            return GL_NEVER;
+        case RHI_COMPARE_LESS:
+            return GL_LESS;
+        case RHI_COMPARE_EQUAL:
+            return GL_EQUAL;
+        case RHI_COMPARE_LESS_EQUAL:
+            return GL_LEQUAL;
+        case RHI_COMPARE_GREATER:
+            return GL_GREATER;
+        case RHI_COMPARE_NOT_EQUAL:
+            return GL_NOTEQUAL;
+        case RHI_COMPARE_GREATER_EQUAL:
+            return GL_GEQUAL;
+        case RHI_COMPARE_ALWAYS:
+        default:
+            return GL_ALWAYS;
+    }
+}
+
 base::Status check_gl_error(const char* call) {
     const GLenum error = glGetError();
     if (error == GL_NO_ERROR) {
@@ -314,17 +336,23 @@ void GlCommandList::marker_msg(const char* msg, uint32_t color) {
     commands_.push_back(std::move(command));
 }
 
-void GlCommandList::begin_render(BackendResource* color_texture, uint32_t load_op,
-                                 const float clear_color[4], uint32_t width, uint32_t height) {
+void GlCommandList::begin_render(BackendResource* color_texture, BackendResource* depth_texture,
+                                 uint32_t load_op, const float clear_color[4],
+                                 uint32_t depth_load_op, float clear_depth,
+                                 uint32_t clear_stencil, uint32_t width, uint32_t height) {
     if (!recording_ || color_texture == nullptr) {
         return;
     }
     Command command{};
     command.type = Command::Type::BeginRender;
     command.resource = color_texture;
+    command.resource2 = depth_texture;
     command.a = load_op;
     command.b = width;
     command.c = height;
+    command.d = depth_load_op;
+    command.clear_depth = clear_depth;
+    command.clear_stencil = clear_stencil;
     if (clear_color != nullptr) {
         std::memcpy(command.clear, clear_color, sizeof(command.clear));
     }
@@ -337,6 +365,34 @@ void GlCommandList::end_render() {
     }
     Command command{};
     command.type = Command::Type::EndRender;
+    commands_.push_back(std::move(command));
+}
+
+void GlCommandList::set_viewport(const rhi_viewport_t& viewport) {
+    if (!recording_) {
+        return;
+    }
+    Command command{};
+    command.type = Command::Type::SetViewport;
+    command.f[0] = viewport.x;
+    command.f[1] = viewport.y;
+    command.f[2] = viewport.width;
+    command.f[3] = viewport.height;
+    command.f[4] = viewport.min_depth;
+    command.f[5] = viewport.max_depth;
+    commands_.push_back(std::move(command));
+}
+
+void GlCommandList::set_scissor(const rhi_scissor_t& scissor) {
+    if (!recording_) {
+        return;
+    }
+    Command command{};
+    command.type = Command::Type::SetScissor;
+    command.i[0] = scissor.x;
+    command.i[1] = scissor.y;
+    command.i[2] = static_cast<int32_t>(scissor.width);
+    command.i[3] = static_cast<int32_t>(scissor.height);
     commands_.push_back(std::move(command));
 }
 
@@ -457,6 +513,8 @@ base::Status replay_gl_command_list(GlDevice* device, GlCommandList* cmd) {
     uint64_t index_offset = 0;
     uint32_t index_type = RHI_INDEX_TYPE_UINT16;
     bool in_render = false;
+    GlResource* active_depth = nullptr;
+    GLenum active_depth_attachment = 0;
     std::array<GlResource*, 64> bound_textures{};
     std::array<GlResource*, RHI_BINDING_UBO_BASE + RHI_BINDING_SLOTS_PER_CLASS> bound_buffers{};
     std::array<GlResource*, 32> bound_samplers{};
@@ -535,6 +593,25 @@ base::Status replay_gl_command_list(GlDevice* device, GlCommandList* cmd) {
                                        "gl: render target has no framebuffer");
                 }
                 glBindFramebuffer(GL_FRAMEBUFFER, target->fbo_);
+                auto* depth = static_cast<GlResource*>(command.resource2);
+                if (depth != nullptr && depth->texture_ != 0) {
+                    active_depth = depth;
+                    active_depth_attachment =
+                        depth->format_ == RHI_FORMAT_D24_UNORM_S8_UINT
+                            ? GL_DEPTH_STENCIL_ATTACHMENT
+                            : GL_DEPTH_ATTACHMENT;
+                    if (depth->target_ == GL_TEXTURE_2D) {
+                        glFramebufferTexture2D(GL_FRAMEBUFFER, active_depth_attachment,
+                                               GL_TEXTURE_2D, depth->texture_, 0);
+                    } else {
+                        glFramebufferTextureLayer(GL_FRAMEBUFFER, active_depth_attachment,
+                                                  depth->target_, depth->texture_, 0);
+                    }
+                    if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
+                        return make_status(RHI_ERR_BACKEND,
+                                           "gl: depth framebuffer attachment is incomplete");
+                    }
+                }
                 glViewport(0, 0, static_cast<GLsizei>(command.b),
                            static_cast<GLsizei>(command.c));
                 glScissor(0, 0, static_cast<GLsizei>(command.b),
@@ -555,15 +632,48 @@ base::Status replay_gl_command_list(GlDevice* device, GlCommandList* cmd) {
                                  command.clear[3]);
                     glClear(GL_COLOR_BUFFER_BIT);
                 }
+                if (depth != nullptr && command.d == RHI_LOAD_OP_CLEAR) {
+                    glClearDepth(static_cast<GLdouble>(command.clear_depth));
+                    glClearStencil(static_cast<GLint>(command.clear_stencil));
+                    GLbitfield clear_bits = GL_DEPTH_BUFFER_BIT;
+                    if (depth->format_ == RHI_FORMAT_D24_UNORM_S8_UINT) {
+                        clear_bits |= GL_STENCIL_BUFFER_BIT;
+                    }
+                    glClear(clear_bits);
+                }
                 in_render = true;
                 break;
             }
             case GlCommandList::Command::Type::EndRender:
                 if (in_render) {
+                    if (active_depth != nullptr) {
+                        if (active_depth->target_ == GL_TEXTURE_2D) {
+                            glFramebufferTexture2D(GL_FRAMEBUFFER, active_depth_attachment,
+                                                   GL_TEXTURE_2D, 0, 0);
+                        } else {
+                            glFramebufferTextureLayer(GL_FRAMEBUFFER, active_depth_attachment,
+                                                      active_depth->target_, 0, 0);
+                        }
+                        active_depth = nullptr;
+                    }
                     glDisable(GL_FRAMEBUFFER_SRGB);
                     glDisable(GL_SCISSOR_TEST);
                     glBindFramebuffer(GL_FRAMEBUFFER, 0);
                     in_render = false;
+                }
+                break;
+            case GlCommandList::Command::Type::SetViewport:
+                if (in_render) {
+                    glViewport(static_cast<GLint>(command.f[0]), static_cast<GLint>(command.f[1]),
+                               static_cast<GLsizei>(command.f[2]),
+                               static_cast<GLsizei>(command.f[3]));
+                    glDepthRange(static_cast<GLdouble>(command.f[4]),
+                                 static_cast<GLdouble>(command.f[5]));
+                }
+                break;
+            case GlCommandList::Command::Type::SetScissor:
+                if (in_render) {
+                    glScissor(command.i[0], command.i[1], command.i[2], command.i[3]);
                 }
                 break;
             case GlCommandList::Command::Type::BindPipeline: {
@@ -578,6 +688,14 @@ base::Status replay_gl_command_list(GlDevice* device, GlCommandList* cmd) {
                                                                                   : GL_BACK);
                         glFrontFace(GL_CCW);
                     }
+                    if (current_pipeline->depth_test_enable_ != 0u) {
+                        glEnable(GL_DEPTH_TEST);
+                        glDepthFunc(to_gl_compare_op(current_pipeline->depth_compare_op_));
+                    } else {
+                        glDisable(GL_DEPTH_TEST);
+                    }
+                    glDepthMask(current_pipeline->depth_write_enable_ != 0u ? GL_TRUE
+                                                                            : GL_FALSE);
                     if (current_pipeline->push_ubo_ != 0) {
                         glBindBufferBase(GL_UNIFORM_BUFFER, 0, current_pipeline->push_ubo_);
                     }

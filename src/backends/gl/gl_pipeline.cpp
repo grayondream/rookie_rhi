@@ -255,6 +255,12 @@ GlPipeline::GlPipeline(GlDevice* device, const rhi_pipeline_desc_t& desc) : devi
     sampled_texture_units_.fill(-1);
     storage_image_units_.fill(-1);
     color_format_ = desc.color_format;
+    if (desc.struct_size >= sizeof(rhi_pipeline_desc_t)) {
+        depth_format_ = desc.depth_format;
+        depth_test_enable_ = desc.depth_test_enable;
+        depth_write_enable_ = desc.depth_write_enable;
+        depth_compare_op_ = desc.depth_compare_op;
+    }
     push_constant_size_ = desc.push_constant_size;
     push_constant_stages_ = desc.push_constant_stages;
     vertex_stride_ = desc.vertex_stride;
@@ -300,6 +306,12 @@ base::Result<std::unique_ptr<BackendPipeline>> GlDevice::create_pipeline(
     GlFormatInfo color_info{};
     if (!gl_format_info(desc.color_format, &color_info) || color_info.depth) {
         return make_status(RHI_ERR_UNSUPPORTED, "gl: unsupported pipeline color_format");
+    }
+    if (desc.struct_size >= sizeof(rhi_pipeline_desc_t) && desc.depth_format != 0) {
+        GlFormatInfo depth_info{};
+        if (!gl_format_info(desc.depth_format, &depth_info) || !depth_info.depth) {
+            return make_status(RHI_ERR_UNSUPPORTED, "gl: unsupported pipeline depth_format");
+        }
     }
     GlContextScope scope(&context_);
     if (!scope.ok()) {

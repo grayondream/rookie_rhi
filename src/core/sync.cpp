@@ -85,7 +85,12 @@ extern "C" void rhi_timeline_destroy(rhi_timeline_t tl) {
     slot->generation = (slot->generation % 0xFFFFFFFFu) + 1u;
     slot->last_queue_index.store(0xFFFFFFFFu, std::memory_order_relaxed);
     slot->last_queue_generation.store(0, std::memory_order_relaxed);
-    slot->impl.reset();
+    // A submitted command may still have the backend semaphore in flight; keep the
+    // implementation alive until the queue goes idle (drained below when possible).
+    if (slot->impl != nullptr) {
+        device->deferred_timelines.push_back(std::move(slot->impl));
+        drain_deferred_releases(device);
+    }
 }
 
 extern "C" void rhi_timeline_signal(rhi_timeline_t tl, uint64_t value) {

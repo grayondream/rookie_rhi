@@ -234,9 +234,13 @@ public:
     void begin_marker(const char* name, uint32_t color) override;
     void end_marker() override;
     void marker_msg(const char* msg, uint32_t color) override;
-    void begin_render(BackendResource* color_texture, uint32_t load_op,
-                      const float clear_color[4], uint32_t width, uint32_t height) override;
+    void begin_render(BackendResource* color_texture, BackendResource* depth_texture,
+                      uint32_t load_op, const float clear_color[4], uint32_t depth_load_op,
+                      float clear_depth, uint32_t clear_stencil, uint32_t width,
+                      uint32_t height) override;
     void end_render() override;
+    void set_viewport(const rhi_viewport_t& viewport) override;
+    void set_scissor(const rhi_scissor_t& scissor) override;
     void bind_pipeline(BackendPipeline* pipeline) override;
     void bind_vertex_buffer(BackendResource* buffer, uint64_t offset) override;
     void bind_index_buffer(BackendResource* buffer, uint64_t offset, uint32_t index_type) override;

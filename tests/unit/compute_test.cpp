@@ -592,6 +592,34 @@ TEST(ComputeTest, BindlessComputeSamplesAndWrites) {
         rhi_compute_pipeline_create(device, &bindless_desc);
     ASSERT_NE(bindless_pipeline, nullptr) << last_error_message();
 
+    rhi_pipeline_reflect_t reflect{};
+    reflect.struct_size = sizeof(reflect);
+    ASSERT_EQ(rhi_pipeline_reflect(bindless_pipeline, &reflect), RHI_OK)
+        << last_error_message();
+    EXPECT_EQ(reflect.bindless_texture_count, 0u);
+    EXPECT_EQ(reflect.bindless_sampler_count, 0u);
+    EXPECT_EQ(reflect.bindless_buffer_count, 0u);
+    EXPECT_EQ(reflect.bindless_storage_count, 0u);
+    EXPECT_NE(reflect.flags & RHI_PIPELINE_REFLECT_HAS_BINDLESS, 0u);
+    EXPECT_NE(reflect.flags & RHI_PIPELINE_REFLECT_BINDLESS_UNBOUNDED, 0u);
+
+    rhi_compute_pipeline_desc_t sized_desc{};
+    sized_desc.struct_size = sizeof(sized_desc);
+    sized_desc.compute_shader_path = "tests/shaders/compute_bindless_sized.hlsl";
+    rhi_pipeline_t sized_pipeline = rhi_compute_pipeline_create(device, &sized_desc);
+    ASSERT_NE(sized_pipeline, nullptr) << last_error_message();
+    rhi_pipeline_reflect_t sized_reflect{};
+    sized_reflect.struct_size = sizeof(sized_reflect);
+    ASSERT_EQ(rhi_pipeline_reflect(sized_pipeline, &sized_reflect), RHI_OK)
+        << last_error_message();
+    EXPECT_EQ(sized_reflect.bindless_texture_count, 16u);
+    EXPECT_EQ(sized_reflect.bindless_sampler_count, 16u);
+    EXPECT_EQ(sized_reflect.bindless_buffer_count, 16u);
+    EXPECT_EQ(sized_reflect.bindless_storage_count, 16u);
+    EXPECT_NE(sized_reflect.flags & RHI_PIPELINE_REFLECT_HAS_BINDLESS, 0u);
+    EXPECT_EQ(sized_reflect.flags & RHI_PIPELINE_REFLECT_BINDLESS_UNBOUNDED, 0u);
+    rhi_pipeline_destroy(sized_pipeline);
+
     ComputeQueueCmd queue_cmd = create_compute_queue_cmd(device);
     rhi_queue_t queue = queue_cmd.queue;
     ASSERT_NE(queue, nullptr) << last_error_message();

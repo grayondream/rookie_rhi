@@ -41,6 +41,17 @@ typedef enum rhi_load_op_t {
     RHI_LOAD_OP_CLEAR,
 } rhi_load_op_t;
 
+typedef enum rhi_compare_op_t {
+    RHI_COMPARE_NEVER = 0,
+    RHI_COMPARE_LESS,
+    RHI_COMPARE_EQUAL,
+    RHI_COMPARE_LESS_EQUAL,
+    RHI_COMPARE_GREATER,
+    RHI_COMPARE_NOT_EQUAL,
+    RHI_COMPARE_GREATER_EQUAL,
+    RHI_COMPARE_ALWAYS,
+} rhi_compare_op_t;
+
 typedef struct rhi_pipeline_desc_t {
     uint32_t struct_size;
     const uint32_t* vertex_spirv;
@@ -60,7 +71,15 @@ typedef struct rhi_pipeline_desc_t {
      * overrides the corresponding *_spirv fields; raw SPIR-V stays supported. */
     const char* vertex_shader_path;
     const char* fragment_shader_path;
+    /* Appended in ABI v0.1: depth state. Callers using RHI_PIPELINE_DESC_V1_SIZE
+     * (the pre-depth struct size) get depth_format=0 and depth test/write disabled. */
+    uint32_t depth_format;       /* 0 = no depth attachment; D32_FLOAT / D24_UNORM_S8_UINT */
+    uint32_t depth_test_enable;
+    uint32_t depth_write_enable;
+    uint32_t depth_compare_op;   /* rhi_compare_op_t */
 } rhi_pipeline_desc_t;
+
+#define RHI_PIPELINE_DESC_V1_SIZE offsetof(rhi_pipeline_desc_t, depth_format)
 
 RHI_API rhi_pipeline_t rhi_pipeline_create(rhi_device_t device, const rhi_pipeline_desc_t* desc);
 
@@ -85,10 +104,37 @@ typedef struct rhi_render_target_desc_t {
     rhi_resource_t color_texture;
     uint32_t load_op;
     float clear_color[4];
+    /* Appended depth attachment. Callers using RHI_RENDER_TARGET_DESC_V1_SIZE get
+     * no depth attachment. */
+    rhi_resource_t depth_texture;
+    uint32_t depth_load_op;      /* rhi_load_op_t */
+    float clear_depth;
+    uint32_t clear_stencil;
 } rhi_render_target_desc_t;
+
+#define RHI_RENDER_TARGET_DESC_V1_SIZE offsetof(rhi_render_target_desc_t, depth_texture)
 
 RHI_API void rhi_cmd_begin_render(rhi_cmd_t cmd, const rhi_render_target_desc_t* target);
 RHI_API void rhi_cmd_end_render(rhi_cmd_t cmd);
+
+typedef struct rhi_viewport_t {
+    float x;
+    float y;
+    float width;
+    float height;
+    float min_depth;
+    float max_depth;
+} rhi_viewport_t;
+
+typedef struct rhi_scissor_t {
+    int32_t x;
+    int32_t y;
+    uint32_t width;
+    uint32_t height;
+} rhi_scissor_t;
+
+RHI_API void rhi_cmd_set_viewport(rhi_cmd_t cmd, const rhi_viewport_t* viewport);
+RHI_API void rhi_cmd_set_scissor(rhi_cmd_t cmd, const rhi_scissor_t* scissor);
 RHI_API void rhi_cmd_bind_pipeline(rhi_cmd_t cmd, rhi_pipeline_t pipeline);
 RHI_API void rhi_cmd_bind_vertex_buffer(rhi_cmd_t cmd, rhi_resource_t buffer, uint64_t offset);
 RHI_API void rhi_cmd_bind_index_buffer(rhi_cmd_t cmd, rhi_resource_t buffer, uint64_t offset,

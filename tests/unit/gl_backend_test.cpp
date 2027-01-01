@@ -90,6 +90,138 @@ TEST(GlBackend, CreatesDeviceReportsCapsAndInfo) {
     rhi_device_destroy(device);
 }
 
+TEST(GlBackend, DepthAttachmentClearReadback) {
+    rhi_device_desc_t device_desc = gl_device_desc();
+    rhi_device_t device = rhi_device_create(&device_desc);
+    ASSERT_NE(device, nullptr) << last_error_message();
+
+    rhi_texture_desc_t color_desc = color_target_desc(8, 8);
+    rhi_resource_t color = rhi_texture_create(device, &color_desc);
+    ASSERT_NE(color, nullptr) << last_error_message();
+
+    rhi_texture_desc_t depth_desc{};
+    depth_desc.struct_size = sizeof(depth_desc);
+    depth_desc.width = 8;
+    depth_desc.height = 8;
+    depth_desc.depth = 1;
+    depth_desc.mip_levels = 1;
+    depth_desc.array_layers = 1;
+    depth_desc.sample_count = 1;
+    depth_desc.format = RHI_FORMAT_D32_FLOAT;
+    depth_desc.usage = RHI_USAGE_DEPTH_STENCIL | RHI_USAGE_TRANSFER_SRC;
+    rhi_resource_t depth = rhi_texture_create(device, &depth_desc);
+    ASSERT_NE(depth, nullptr) << last_error_message();
+
+    rhi_buffer_desc_t readback_desc = host_buffer_desc(8 * 8 * 4, RHI_USAGE_TRANSFER_DST);
+    rhi_resource_t readback = rhi_buffer_create(device, &readback_desc);
+    ASSERT_NE(readback, nullptr) << last_error_message();
+
+    rhi_shader_desc_t shader_desc{};
+    shader_desc.struct_size = sizeof(shader_desc);
+    shader_desc.shader_path = "tests/shaders/pbr.hlsl";
+    shader_desc.stage = RHI_SHADER_STAGE_VERTEX;
+    shader_desc.entry_point = "VSMain";
+    rhi_shader_t vs = rhi_shader_compile(device, &shader_desc);
+    shader_desc.stage = RHI_SHADER_STAGE_FRAGMENT;
+    shader_desc.entry_point = "PSMain";
+    rhi_shader_t fs = rhi_shader_compile(device, &shader_desc);
+    ASSERT_NE(vs, nullptr) << last_error_message();
+    ASSERT_NE(fs, nullptr) << last_error_message();
+
+    static const rhi_vertex_attribute_desc_t attrs[] = {
+        {0, RHI_VERTEX_FORMAT_FLOAT2, 0},
+        {1, RHI_VERTEX_FORMAT_FLOAT2, 8},
+    };
+    rhi_pipeline_desc_t pipeline_desc{};
+    pipeline_desc.struct_size = sizeof(pipeline_desc);
+    uint64_t vertex_size = 0;
+    uint64_t fragment_size = 0;
+    pipeline_desc.vertex_spirv = rhi_shader_get_spirv(vs, &vertex_size);
+    pipeline_desc.vertex_spirv_size = vertex_size;
+    pipeline_desc.fragment_spirv = rhi_shader_get_spirv(fs, &fragment_size);
+    pipeline_desc.fragment_spirv_size = fragment_size;
+    pipeline_desc.vertex_stride = 16;
+    pipeline_desc.vertex_attributes = attrs;
+    pipeline_desc.vertex_attribute_count = 2;
+    pipeline_desc.color_format = RHI_FORMAT_RGBA8_UNORM;
+    pipeline_desc.push_constant_size = 48;
+    pipeline_desc.push_constant_stages = RHI_SHADER_STAGE_VERTEX | RHI_SHADER_STAGE_FRAGMENT;
+    pipeline_desc.cull_mode = RHI_CULL_NONE;
+    pipeline_desc.vertex_entry_point = "VSMain";
+    pipeline_desc.fragment_entry_point = "PSMain";
+    pipeline_desc.depth_format = RHI_FORMAT_D32_FLOAT;
+    pipeline_desc.depth_test_enable = 1;
+    pipeline_desc.depth_write_enable = 1;
+    pipeline_desc.depth_compare_op = RHI_COMPARE_LESS_EQUAL;
+    rhi_pipeline_t pipeline = rhi_pipeline_create(device, &pipeline_desc);
+    ASSERT_NE(pipeline, nullptr) << last_error_message();
+
+    rhi_queue_t queue = rhi_queue_create(device, RHI_QUEUE_GRAPHICS);
+    rhi_timeline_t timeline = rhi_timeline_create(device, 0);
+    rhi_cmd_t cmd = rhi_cmd_create(device, RHI_QUEUE_GRAPHICS);
+    ASSERT_EQ(rhi_cmd_begin(cmd), RHI_OK);
+    rhi_barrier_desc_t to_color{};
+    to_color.struct_size = sizeof(to_color);
+    to_color.before_stage_mask = RHI_STAGE_TOP_OF_PIPE;
+    to_color.after_stage_mask = RHI_STAGE_COLOR_ATTACHMENT;
+    to_color.after_access_mask = RHI_ACCESS_COLOR_ATTACHMENT_WRITE;
+    to_color.layout = RHI_LAYOUT_COLOR_ATTACHMENT;
+    to_color.resource = color;
+    rhi_cmd_barrier_enhanced(cmd, &to_color, 1);
+    rhi_barrier_desc_t to_depth{};
+    to_depth.struct_size = sizeof(to_depth);
+    to_depth.before_stage_mask = RHI_STAGE_TOP_OF_PIPE;
+    to_depth.after_stage_mask = RHI_STAGE_EARLY_DEPTH | RHI_STAGE_LATE_DEPTH;
+    to_depth.after_access_mask = RHI_ACCESS_DEPTH_STENCIL_WRITE;
+    to_depth.layout = RHI_LAYOUT_DEPTH_STENCIL_ATTACHMENT;
+    to_depth.resource = depth;
+    rhi_cmd_barrier_enhanced(cmd, &to_depth, 1);
+    rhi_render_target_desc_t target{};
+    target.struct_size = sizeof(target);
+    target.color_texture = color;
+    target.load_op = RHI_LOAD_OP_CLEAR;
+    target.clear_color[3] = 1.0F;
+    target.depth_texture = depth;
+    target.depth_load_op = RHI_LOAD_OP_CLEAR;
+    target.clear_depth = 0.25F;
+    rhi_cmd_begin_render(cmd, &target);
+    rhi_cmd_bind_pipeline(cmd, pipeline);
+    rhi_cmd_end_render(cmd);
+    rhi_barrier_desc_t to_transfer{};
+    to_transfer.struct_size = sizeof(to_transfer);
+    to_transfer.before_stage_mask = RHI_STAGE_LATE_DEPTH;
+    to_transfer.before_access_mask = RHI_ACCESS_DEPTH_STENCIL_WRITE;
+    to_transfer.after_stage_mask = RHI_STAGE_TRANSFER;
+    to_transfer.after_access_mask = RHI_ACCESS_TRANSFER_READ;
+    to_transfer.layout = RHI_LAYOUT_TRANSFER_SRC;
+    to_transfer.resource = depth;
+    rhi_cmd_barrier_enhanced(cmd, &to_transfer, 1);
+    rhi_cmd_copy_texture_to_buffer(cmd, depth, readback, 0);
+    ASSERT_EQ(rhi_cmd_end(cmd), RHI_OK) << last_error_message();
+    ASSERT_EQ(rhi_queue_submit(queue, cmd, timeline, 1), RHI_OK) << last_error_message();
+    ASSERT_EQ(rhi_timeline_wait_timeout(timeline, 1, 1000000000ull), RHI_OK)
+        << last_error_message();
+
+    void* pixels = nullptr;
+    ASSERT_EQ(rhi_buffer_map(readback, 0, 8 * 8 * 4, &pixels), RHI_OK) << last_error_message();
+    const float* depths = static_cast<const float*>(pixels);
+    for (int i = 0; i < 64; ++i) {
+        EXPECT_NEAR(depths[i], 0.25F, 1e-4F) << "depth pixel " << i;
+    }
+    rhi_buffer_unmap(readback);
+
+    rhi_cmd_destroy(cmd);
+    rhi_timeline_destroy(timeline);
+    rhi_queue_destroy(queue);
+    rhi_pipeline_destroy(pipeline);
+    rhi_shader_destroy(vs);
+    rhi_shader_destroy(fs);
+    rhi_resource_destroy(readback);
+    rhi_resource_destroy(depth);
+    rhi_resource_destroy(color);
+    rhi_device_destroy(device);
+}
+
 TEST(GlBackend, ResourcesMapAndUnsupportedCapabilities) {
     rhi_device_desc_t desc = gl_device_desc();
     rhi_device_t device = rhi_device_create(&desc);

@@ -687,6 +687,7 @@ extern "C" rhi_cmd_t rhi_cmd_create(rhi_device_t device, uint32_t queue_type) {
     slot.in_render = false;
     slot.bound_pipeline = nullptr;
     slot.render_color_format = 0;
+    slot.render_depth_format = 0;
     slot.has_last_queue = false;
     return make_command_token(device, index, slot.generation);
 }
@@ -735,6 +736,7 @@ extern "C" void rhi_cmd_destroy(rhi_cmd_t cmd) {
         slot->in_render = false;
         slot->bound_pipeline = nullptr;
         slot->render_color_format = 0;
+        slot->render_depth_format = 0;
         drain_deferred_releases(device);
     }
 }
@@ -783,6 +785,7 @@ extern "C" rhi_status_t rhi_cmd_begin(rhi_cmd_t cmd) {
     slot->in_render = false;
     slot->bound_pipeline = nullptr;
     slot->render_color_format = 0;
+    slot->render_depth_format = 0;
     return RHI_OK;
 }
 
@@ -826,6 +829,7 @@ extern "C" rhi_status_t rhi_cmd_end(rhi_cmd_t cmd) {
         slot->in_render = false;
         slot->bound_pipeline = nullptr;
         slot->render_color_format = 0;
+        slot->render_depth_format = 0;
     }
     const rookie::base::Status end_status = slot->impl->end();
     if (!end_status.ok()) {
@@ -902,6 +906,7 @@ extern "C" rhi_status_t rhi_cmd_reset(rhi_cmd_t cmd) {
     slot->in_render = false;
     slot->bound_pipeline = nullptr;
     slot->render_color_format = 0;
+    slot->render_depth_format = 0;
     slot->has_last_queue = false;
     return RHI_OK;
 }

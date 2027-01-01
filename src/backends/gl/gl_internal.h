@@ -25,12 +25,15 @@ class GlDevice;
     X(PFNGLENABLEPROC, p_glEnable)                                                                   \
     X(PFNGLDISABLEPROC, p_glDisable)                                                                 \
     X(PFNGLCLEARCOLORPROC, p_glClearColor)                                                           \
+    X(PFNGLCLEARDEPTHPROC, p_glClearDepth)                                                           \
+    X(PFNGLCLEARSTENCILPROC, p_glClearStencil)                                                       \
     X(PFNGLCLEARPROC, p_glClear)                                                                     \
     X(PFNGLVIEWPORTPROC, p_glViewport)                                                               \
     X(PFNGLSCISSORPROC, p_glScissor)                                                                 \
     X(PFNGLCOLORMASKPROC, p_glColorMask)                                                             \
     X(PFNGLDEPTHMASKPROC, p_glDepthMask)                                                             \
     X(PFNGLDEPTHFUNCPROC, p_glDepthFunc)                                                             \
+    X(PFNGLDEPTHRANGEPROC, p_glDepthRange)                                                           \
     X(PFNGLCLIPCONTROLPROC, p_glClipControl)                                                         \
     X(PFNGLGENBUFFERSPROC, p_glGenBuffers)                                                           \
     X(PFNGLDELETEBUFFERSPROC, p_glDeleteBuffers)                                                     \
@@ -120,12 +123,15 @@ extern thread_local GlFunctions* g_active_gl;
 #define glEnable (g_active_gl->p_glEnable)
 #define glDisable (g_active_gl->p_glDisable)
 #define glClearColor (g_active_gl->p_glClearColor)
+#define glClearDepth (g_active_gl->p_glClearDepth)
+#define glClearStencil (g_active_gl->p_glClearStencil)
 #define glClear (g_active_gl->p_glClear)
 #define glViewport (g_active_gl->p_glViewport)
 #define glScissor (g_active_gl->p_glScissor)
 #define glColorMask (g_active_gl->p_glColorMask)
 #define glDepthMask (g_active_gl->p_glDepthMask)
 #define glDepthFunc (g_active_gl->p_glDepthFunc)
+#define glDepthRange (g_active_gl->p_glDepthRange)
 #define glClipControl (g_active_gl->p_glClipControl)
 #define glGenBuffers (g_active_gl->p_glGenBuffers)
 #define glDeleteBuffers (g_active_gl->p_glDeleteBuffers)
@@ -327,6 +333,10 @@ public:
     GLint push_block_index_{-1};
     bool is_compute_{false};
     uint32_t color_format_{0};
+    uint32_t depth_format_{0};
+    uint32_t depth_test_enable_{0};
+    uint32_t depth_write_enable_{0};
+    uint32_t depth_compare_op_{RHI_COMPARE_LESS};
     uint32_t push_constant_size_{0};
     uint32_t push_constant_stages_{0};
     uint32_t vertex_stride_{0};
@@ -391,9 +401,13 @@ public:
     void begin_marker(const char* name, uint32_t color) override;
     void end_marker() override;
     void marker_msg(const char* msg, uint32_t color) override;
-    void begin_render(BackendResource* color_texture, uint32_t load_op,
-                      const float clear_color[4], uint32_t width, uint32_t height) override;
+    void begin_render(BackendResource* color_texture, BackendResource* depth_texture,
+                      uint32_t load_op, const float clear_color[4], uint32_t depth_load_op,
+                      float clear_depth, uint32_t clear_stencil, uint32_t width,
+                      uint32_t height) override;
     void end_render() override;
+    void set_viewport(const rhi_viewport_t& viewport) override;
+    void set_scissor(const rhi_scissor_t& scissor) override;
     void bind_pipeline(BackendPipeline* pipeline) override;
     void bind_vertex_buffer(BackendResource* buffer, uint64_t offset) override;
     void bind_index_buffer(BackendResource* buffer, uint64_t offset, uint32_t index_type) override;
@@ -429,6 +443,8 @@ public:
             MarkerMsg,
             BeginRender,
             EndRender,
+            SetViewport,
+            SetScissor,
             BindPipeline,
             BindVertexBuffer,
             BindIndexBuffer,
@@ -451,6 +467,10 @@ public:
         uint32_t d{0};
         int32_t si{0};
         uint64_t u64{0};
+        float clear_depth{1.0F};
+        uint32_t clear_stencil{0};
+        float f[6]{0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F};
+        int32_t i[4]{0, 0, 0, 0};
         float clear[4]{0.0F, 0.0F, 0.0F, 0.0F};
         std::string text;
         uint32_t color{0};

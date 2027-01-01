@@ -46,7 +46,8 @@ uint64_t now_ns() {
 
 void drain_deferred_releases(rhi_device* device) {
     if (!device_alive(device) ||
-        (device->deferred_releases.empty() && device->deferred_pipelines.empty())) {
+        (device->deferred_releases.empty() && device->deferred_pipelines.empty() &&
+         device->deferred_timelines.empty())) {
         return;
     }
     bool all_idle = true;
@@ -82,6 +83,7 @@ void drain_deferred_releases(rhi_device* device) {
         }
         device->deferred_releases.clear();
         device->deferred_pipelines.clear();
+        device->deferred_timelines.clear();
     }
 }
 
@@ -203,6 +205,7 @@ extern "C" void rhi_device_destroy(rhi_device_t device) {
     device->resources.clear();
     device->deferred_releases.clear();
     device->deferred_pipelines.clear();
+    device->deferred_timelines.clear();
     device->pipelines.clear();
     device->shaders.clear();
     device->memories.clear();

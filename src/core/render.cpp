@@ -1,9 +1,11 @@
 #include "core/core_internal.h"
 
 #include "shader_compiler.h"
+#include "shader_reflect.h"
 
 #include <algorithm>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <utility>
 #include <vector>
@@ -17,6 +19,28 @@ constexpr uint64_t kMaxShaderSizeBytes = 16ull * 1024ull * 1024ull;
 
 bool is_color_format(uint32_t format) noexcept {
     return format >= RHI_FORMAT_R8_UNORM && format <= RHI_FORMAT_RGBA32_FLOAT;
+}
+
+bool is_depth_format(uint32_t format) noexcept {
+    return format == RHI_FORMAT_D32_FLOAT || format == RHI_FORMAT_D24_UNORM_S8_UINT;
+}
+
+rhi_pipeline_desc_t snapshot_pipeline_desc(const rhi_pipeline_desc_t* desc) {
+    rhi_pipeline_desc_t out{};
+    const uint64_t size = std::min<uint64_t>(desc->struct_size, sizeof(out));
+    std::memcpy(&out, desc, static_cast<size_t>(size));
+    return out;
+}
+
+rhi_render_target_desc_t snapshot_render_target_desc(const rhi_render_target_desc_t* desc) {
+    rhi_render_target_desc_t out{};
+    const uint64_t size = std::min<uint64_t>(desc->struct_size, sizeof(out));
+    std::memcpy(&out, desc, static_cast<size_t>(size));
+    if (size < sizeof(out)) {
+        out.depth_load_op = RHI_LOAD_OP_LOAD;
+        out.clear_depth = 1.0F;
+    }
+    return out;
 }
 
 uint32_t vertex_format_size(uint32_t format) noexcept {
@@ -121,7 +145,9 @@ extern "C" rhi_pipeline_t rhi_pipeline_create(rhi_device_t device, const rhi_pip
         set_last_error(RHI_ERR_INVALID_ARGUMENT, "device is null or destroyed");
         return nullptr;
     }
-    if (desc == nullptr || desc->struct_size < sizeof(rhi_pipeline_desc_t)) {
+    if (desc == nullptr || desc->struct_size < RHI_PIPELINE_DESC_V1_SIZE ||
+        (desc->struct_size < sizeof(rhi_pipeline_desc_t) &&
+         desc->struct_size != RHI_PIPELINE_DESC_V1_SIZE)) {
         set_last_error(RHI_ERR_INVALID_ARGUMENT,
                        "pipeline desc is null or struct_size mismatch");
         return nullptr;
@@ -137,7 +163,21 @@ extern "C" rhi_pipeline_t rhi_pipeline_create(rhi_device_t device, const rhi_pip
         return nullptr;
     }
 
-    rhi_pipeline_desc_t effective = *desc;
+    rhi_pipeline_desc_t effective = snapshot_pipeline_desc(desc);
+    if (effective.depth_format != 0 && !is_depth_format(effective.depth_format)) {
+        set_last_error(RHI_ERR_INVALID_ARGUMENT, "pipeline depth_format is not depth-renderable");
+        return nullptr;
+    }
+    if (effective.depth_compare_op > RHI_COMPARE_ALWAYS) {
+        set_last_error(RHI_ERR_INVALID_ARGUMENT, "pipeline depth_compare_op is invalid");
+        return nullptr;
+    }
+    if ((effective.depth_test_enable != 0u || effective.depth_write_enable != 0u) &&
+        effective.depth_format == 0u) {
+        set_last_error(RHI_ERR_INVALID_ARGUMENT,
+                       "pipeline depth test/write requires a depth_format");
+        return nullptr;
+    }
     std::vector<uint32_t> compiled_vertex;
     std::vector<uint32_t> compiled_fragment;
     if (desc->vertex_shader_path != nullptr) {
@@ -242,6 +282,28 @@ extern "C" rhi_pipeline_t rhi_pipeline_create(rhi_device_t device, const rhi_pip
         set_last_error(RHI_ERR_INVALID_ARGUMENT, "pipeline cull_mode is invalid");
         return nullptr;
     }
+    PipelineReflectData reflect{};
+    std::string reflect_error;
+    auto vertex_reflect = reflect_pipeline_stage(
+        effective.vertex_spirv, effective.vertex_spirv_size, effective.vertex_entry_point,
+        RHI_SHADER_STAGE_VERTEX, &reflect_error);
+    if (!vertex_reflect.ok()) {
+        set_last_error(vertex_reflect.status());
+        return nullptr;
+    }
+    auto fragment_reflect = reflect_pipeline_stage(
+        effective.fragment_spirv, effective.fragment_spirv_size, effective.fragment_entry_point,
+        RHI_SHADER_STAGE_FRAGMENT, &reflect_error);
+    if (!fragment_reflect.ok()) {
+        set_last_error(fragment_reflect.status());
+        return nullptr;
+    }
+    merge_reflect_data(&reflect, vertex_reflect.value());
+    merge_reflect_data(&reflect, fragment_reflect.value());
+    if (desc->push_constant_size > 0) {
+        reflect.flags |= RHI_PIPELINE_REFLECT_HAS_PUSH_CONSTANTS;
+    }
+
     auto result = device->impl->create_pipeline(effective);
     if (!result.ok()) {
         set_last_error(result.status());
@@ -266,8 +328,14 @@ extern "C" rhi_pipeline_t rhi_pipeline_create(rhi_device_t device, const rhi_pip
     slot.impl = std::shared_ptr<BackendPipeline>(std::move(result.value()));
     slot.is_compute = false;
     slot.color_format = desc->color_format;
+    slot.depth_format = effective.depth_format;
     slot.push_constant_size = desc->push_constant_size;
     slot.push_constant_stages = desc->push_constant_stages;
+    slot.reflect_bindless_texture_count = reflect.bindless_texture_count;
+    slot.reflect_bindless_sampler_count = reflect.bindless_sampler_count;
+    slot.reflect_bindless_buffer_count = reflect.bindless_buffer_count;
+    slot.reflect_bindless_storage_count = reflect.bindless_storage_count;
+    slot.reflect_flags = reflect.flags;
     return make_pipeline_token(device, index, slot.generation);
 }
 
@@ -339,6 +407,19 @@ extern "C" rhi_pipeline_t rhi_compute_pipeline_create(
         set_last_error(RHI_ERR_INVALID_ARGUMENT, "compute pipeline SPIR-V size is invalid");
         return nullptr;
     }
+    PipelineReflectData reflect{};
+    std::string reflect_error;
+    auto compute_reflect = reflect_pipeline_stage(
+        effective.compute_spirv, effective.compute_spirv_size, effective.compute_entry_point,
+        RHI_SHADER_STAGE_COMPUTE, &reflect_error);
+    if (!compute_reflect.ok()) {
+        set_last_error(compute_reflect.status());
+        return nullptr;
+    }
+    merge_reflect_data(&reflect, compute_reflect.value());
+    if (desc->push_constant_size > 0) {
+        reflect.flags |= RHI_PIPELINE_REFLECT_HAS_PUSH_CONSTANTS;
+    }
     auto result = device->impl->create_compute_pipeline(effective);
     if (!result.ok()) {
         set_last_error(result.status());
@@ -365,7 +446,45 @@ extern "C" rhi_pipeline_t rhi_compute_pipeline_create(
     slot.color_format = 0;
     slot.push_constant_size = desc->push_constant_size;
     slot.push_constant_stages = desc->push_constant_stages;
+    slot.reflect_bindless_texture_count = reflect.bindless_texture_count;
+    slot.reflect_bindless_sampler_count = reflect.bindless_sampler_count;
+    slot.reflect_bindless_buffer_count = reflect.bindless_buffer_count;
+    slot.reflect_bindless_storage_count = reflect.bindless_storage_count;
+    slot.reflect_flags = reflect.flags;
     return make_pipeline_token(device, index, slot.generation);
+}
+
+extern "C" rhi_status_t rhi_pipeline_reflect(rhi_pipeline_t pipeline,
+                                             rhi_pipeline_reflect_t* out) {
+    using namespace rookie::rhi;
+    if (pipeline == nullptr) {
+        set_last_error(RHI_ERR_INVALID_ARGUMENT, "pipeline is null");
+        return RHI_ERR_INVALID_ARGUMENT;
+    }
+    rhi_device* device = handle_device_or_null(pipeline);
+    if (device == nullptr) {
+        set_last_error(RHI_ERR_STALE_HANDLE, "pipeline is stale or device destroyed");
+        return RHI_ERR_STALE_HANDLE;
+    }
+    if (out == nullptr || out->struct_size < sizeof(rhi_pipeline_reflect_t)) {
+        set_last_error(RHI_ERR_INVALID_ARGUMENT,
+                       "pipeline reflect out is null or struct_size mismatch");
+        return RHI_ERR_INVALID_ARGUMENT;
+    }
+    std::lock_guard lock(device->mutex);
+    PipelineSlot* slot = nullptr;
+    const HandleCheck check = check_handle(pipeline, device->pipelines, &slot);
+    if (check != HandleCheck::kOk) {
+        set_last_error(RHI_ERR_STALE_HANDLE, "pipeline is stale");
+        return RHI_ERR_STALE_HANDLE;
+    }
+    out->bindless_texture_count = slot->reflect_bindless_texture_count;
+    out->bindless_sampler_count = slot->reflect_bindless_sampler_count;
+    out->bindless_buffer_count = slot->reflect_bindless_buffer_count;
+    out->bindless_storage_count = slot->reflect_bindless_storage_count;
+    out->flags = slot->reflect_flags;
+    clear_last_error();
+    return RHI_OK;
 }
 
 extern "C" void rhi_pipeline_destroy(rhi_pipeline_t pipeline) {
@@ -390,6 +509,7 @@ extern "C" void rhi_pipeline_destroy(rhi_pipeline_t pipeline) {
     slot->generation = (slot->generation % 0xFFFFFFFFu) + 1u;
     slot->is_compute = false;
     slot->color_format = 0;
+    slot->depth_format = 0;
     slot->push_constant_size = 0;
     slot->push_constant_stages = 0;
     std::shared_ptr<BackendPipeline> impl = std::move(slot->impl);
@@ -423,34 +543,39 @@ extern "C" void rhi_cmd_begin_render(rhi_cmd_t cmd, const rhi_render_target_desc
         }
         return;
     }
-    if (target == nullptr || target->struct_size < sizeof(rhi_render_target_desc_t)) {
+    if (target == nullptr || target->struct_size < RHI_RENDER_TARGET_DESC_V1_SIZE ||
+        (target->struct_size < sizeof(rhi_render_target_desc_t) &&
+         target->struct_size != RHI_RENDER_TARGET_DESC_V1_SIZE)) {
         record_command_error(device, slot,
                              make_status(RHI_ERR_INVALID_ARGUMENT,
                                          "render target desc is null or struct_size mismatch"));
         return;
     }
+    const rhi_render_target_desc_t render_target = snapshot_render_target_desc(target);
     if (slot->in_render) {
         record_command_error(device, slot,
                              make_status(RHI_ERR_VALIDATION,
                                          "render target already active in this command list"));
         return;
     }
-    if (target->load_op > RHI_LOAD_OP_CLEAR) {
+    if (render_target.load_op > RHI_LOAD_OP_CLEAR ||
+        render_target.depth_load_op > RHI_LOAD_OP_CLEAR) {
         record_command_error(device, slot,
                              make_status(RHI_ERR_INVALID_ARGUMENT, "render load_op is invalid"));
         return;
     }
-    if (target->color_texture == nullptr || handle_device_or_null(target->color_texture) != device) {
+    if (render_target.color_texture == nullptr ||
+        handle_device_or_null(render_target.color_texture) != device) {
         record_command_error(
             device, slot,
-            make_status(target->color_texture == nullptr ? RHI_ERR_INVALID_ARGUMENT
-                                                         : RHI_ERR_STALE_HANDLE,
+            make_status(render_target.color_texture == nullptr ? RHI_ERR_INVALID_ARGUMENT
+                                                               : RHI_ERR_STALE_HANDLE,
                         "render color_texture is invalid or from another device"));
         return;
     }
     ResourceSlot* resource = nullptr;
     const HandleCheck rcheck =
-        check_handle(target->color_texture, device->resources, &resource);
+        check_handle(render_target.color_texture, device->resources, &resource);
     if (rcheck != HandleCheck::kOk || !resource->is_texture) {
         record_command_error(
             device, slot,
@@ -472,7 +597,7 @@ extern "C" void rhi_cmd_begin_render(rhi_cmd_t cmd, const rhi_render_target_desc
                                          "render color_texture format is not color-renderable"));
         return;
     }
-    if (command_resource_layout(slot, target->color_texture, *resource) !=
+    if (command_resource_layout(slot, render_target.color_texture, *resource) !=
         RHI_LAYOUT_COLOR_ATTACHMENT) {
         record_command_error(
             device, slot,
@@ -480,12 +605,70 @@ extern "C" void rhi_cmd_begin_render(rhi_cmd_t cmd, const rhi_render_target_desc
                         "render color_texture must be in RHI_LAYOUT_COLOR_ATTACHMENT"));
         return;
     }
-    retain_command_resource(slot, target->color_texture, *resource);
-    slot->impl->begin_render(resource->impl.get(), target->load_op, target->clear_color,
-                             resource->width, resource->height);
+    ResourceSlot* depth_resource = nullptr;
+    if (render_target.depth_texture != nullptr) {
+        if (handle_device_or_null(render_target.depth_texture) != device) {
+            record_command_error(device, slot,
+                                 make_status(RHI_ERR_STALE_HANDLE,
+                                             "render depth_texture is from another device"));
+            return;
+        }
+        const HandleCheck dcheck =
+            check_handle(render_target.depth_texture, device->resources, &depth_resource);
+        if (dcheck != HandleCheck::kOk || !depth_resource->is_texture) {
+            record_command_error(
+                device, slot,
+                make_status(dcheck == HandleCheck::kStale ? RHI_ERR_STALE_HANDLE
+                                                          : RHI_ERR_INVALID_ARGUMENT,
+                            "render depth_texture must be a live texture"));
+            return;
+        }
+        if ((depth_resource->usage & RHI_USAGE_DEPTH_STENCIL) == 0u) {
+            record_command_error(
+                device, slot,
+                make_status(RHI_ERR_VALIDATION,
+                            "render depth_texture was not created with RHI_USAGE_DEPTH_STENCIL"));
+            return;
+        }
+        if (!is_depth_format(depth_resource->format)) {
+            record_command_error(
+                device, slot,
+                make_status(RHI_ERR_VALIDATION,
+                            "render depth_texture format is not depth-renderable"));
+            return;
+        }
+        if (depth_resource->width != resource->width ||
+            depth_resource->height != resource->height) {
+            record_command_error(
+                device, slot,
+                make_status(RHI_ERR_VALIDATION,
+                            "render depth_texture dimensions must match color_texture"));
+            return;
+        }
+        if (command_resource_layout(slot, render_target.depth_texture, *depth_resource) !=
+            RHI_LAYOUT_DEPTH_STENCIL_ATTACHMENT) {
+            record_command_error(
+                device, slot,
+                make_status(RHI_ERR_VALIDATION,
+                            "render depth_texture must be in "
+                            "RHI_LAYOUT_DEPTH_STENCIL_ATTACHMENT"));
+            return;
+        }
+    }
+    retain_command_resource(slot, render_target.color_texture, *resource);
+    if (depth_resource != nullptr) {
+        retain_command_resource(slot, render_target.depth_texture, *depth_resource);
+    }
+    slot->impl->begin_render(resource->impl.get(),
+                             depth_resource != nullptr ? depth_resource->impl.get() : nullptr,
+                             render_target.load_op, render_target.clear_color,
+                             render_target.depth_load_op, render_target.clear_depth,
+                             render_target.clear_stencil, resource->width, resource->height);
     slot->in_render = true;
     slot->bound_pipeline = nullptr;
     slot->render_color_format = resource->format;
+    slot->render_depth_format =
+        depth_resource != nullptr ? depth_resource->format : 0u;
 }
 
 extern "C" void rhi_cmd_end_render(rhi_cmd_t cmd) {
@@ -518,6 +701,77 @@ extern "C" void rhi_cmd_end_render(rhi_cmd_t cmd) {
     slot->in_render = false;
     slot->bound_pipeline = nullptr;
     slot->render_color_format = 0;
+    slot->render_depth_format = 0;
+}
+
+extern "C" void rhi_cmd_set_viewport(rhi_cmd_t cmd, const rhi_viewport_t* viewport) {
+    using namespace rookie::rhi;
+    if (cmd == nullptr) {
+        set_last_error(RHI_ERR_INVALID_ARGUMENT, "command list is null");
+        return;
+    }
+    rhi_device* device = handle_device_or_null(cmd);
+    if (device == nullptr) {
+        set_last_error(RHI_ERR_STALE_HANDLE, "command list is stale");
+        return;
+    }
+    std::lock_guard lock(device->mutex);
+    rookie::base::Status error;
+    CommandSlot* slot = require_recording(device, cmd, &error);
+    if (slot == nullptr) {
+        if (!error.ok()) {
+            set_last_error(error);
+        }
+        return;
+    }
+    if (!slot->in_render) {
+        record_command_error(device, slot,
+                             make_status(RHI_ERR_VALIDATION,
+                                         "viewport can only be set inside a render pass"));
+        return;
+    }
+    if (viewport == nullptr || !(viewport->width > 0.0F) || !(viewport->height > 0.0F) ||
+        viewport->min_depth < 0.0F || viewport->max_depth > 1.0F ||
+        viewport->min_depth > viewport->max_depth) {
+        record_command_error(device, slot,
+                             make_status(RHI_ERR_INVALID_ARGUMENT, "viewport is invalid"));
+        return;
+    }
+    slot->impl->set_viewport(*viewport);
+}
+
+extern "C" void rhi_cmd_set_scissor(rhi_cmd_t cmd, const rhi_scissor_t* scissor) {
+    using namespace rookie::rhi;
+    if (cmd == nullptr) {
+        set_last_error(RHI_ERR_INVALID_ARGUMENT, "command list is null");
+        return;
+    }
+    rhi_device* device = handle_device_or_null(cmd);
+    if (device == nullptr) {
+        set_last_error(RHI_ERR_STALE_HANDLE, "command list is stale");
+        return;
+    }
+    std::lock_guard lock(device->mutex);
+    rookie::base::Status error;
+    CommandSlot* slot = require_recording(device, cmd, &error);
+    if (slot == nullptr) {
+        if (!error.ok()) {
+            set_last_error(error);
+        }
+        return;
+    }
+    if (!slot->in_render) {
+        record_command_error(device, slot,
+                             make_status(RHI_ERR_VALIDATION,
+                                         "scissor can only be set inside a render pass"));
+        return;
+    }
+    if (scissor == nullptr || scissor->width == 0u || scissor->height == 0u) {
+        record_command_error(device, slot,
+                             make_status(RHI_ERR_INVALID_ARGUMENT, "scissor is invalid"));
+        return;
+    }
+    slot->impl->set_scissor(*scissor);
 }
 
 extern "C" void rhi_cmd_bind_pipeline(rhi_cmd_t cmd, rhi_pipeline_t pipeline) {
@@ -569,6 +823,13 @@ extern "C" void rhi_cmd_bind_pipeline(rhi_cmd_t cmd, rhi_pipeline_t pipeline) {
                 device, slot,
                 make_status(RHI_ERR_VALIDATION,
                             "pipeline color_format does not match the active render target"));
+            return;
+        }
+        if (pipeline_slot->depth_format != slot->render_depth_format) {
+            record_command_error(
+                device, slot,
+                make_status(RHI_ERR_VALIDATION,
+                            "pipeline depth_format does not match the active render target"));
             return;
         }
     } else if (!pipeline_slot->is_compute) {

@@ -178,6 +178,13 @@ RHI_API void rhi_cmd_execute_indirect(rhi_cmd_t cmd, rhi_resource_t commands_buf
                               uint64_t commands_offset, rhi_resource_t count_buffer,
                               uint64_t count_offset, uint32_t max_count, uint32_t command_type);
 
+typedef enum rhi_pipeline_reflect_flags_t {
+    RHI_PIPELINE_REFLECT_NONE = 0,
+    RHI_PIPELINE_REFLECT_HAS_PUSH_CONSTANTS = 1u << 0,
+    RHI_PIPELINE_REFLECT_HAS_BINDLESS = 1u << 1,
+    RHI_PIPELINE_REFLECT_BINDLESS_UNBOUNDED = 1u << 2,
+} rhi_pipeline_reflect_flags_t;
+
 typedef struct rhi_pipeline_reflect_t {
     uint32_t struct_size;
     uint32_t bindless_texture_count;
@@ -186,6 +193,8 @@ typedef struct rhi_pipeline_reflect_t {
     uint32_t bindless_storage_count;
     uint32_t flags;
 } rhi_pipeline_reflect_t;
+
+RHI_API rhi_status_t rhi_pipeline_reflect(rhi_pipeline_t pipeline, rhi_pipeline_reflect_t* out);
 
 #ifdef __cplusplus
 }

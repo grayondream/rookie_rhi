@@ -145,9 +145,13 @@ public:
     virtual void begin_marker(const char* name, uint32_t color) = 0;
     virtual void end_marker() = 0;
     virtual void marker_msg(const char* msg, uint32_t color) = 0;
-    virtual void begin_render(BackendResource* color_texture, uint32_t load_op,
-                              const float clear_color[4], uint32_t width, uint32_t height) = 0;
+    virtual void begin_render(BackendResource* color_texture, BackendResource* depth_texture,
+                              uint32_t load_op, const float clear_color[4], uint32_t depth_load_op,
+                              float clear_depth, uint32_t clear_stencil, uint32_t width,
+                              uint32_t height) = 0;
     virtual void end_render() = 0;
+    virtual void set_viewport(const rhi_viewport_t& viewport) = 0;
+    virtual void set_scissor(const rhi_scissor_t& scissor) = 0;
     virtual void bind_pipeline(BackendPipeline* pipeline) = 0;
     virtual void bind_vertex_buffer(BackendResource* buffer, uint64_t offset) = 0;
     virtual void bind_index_buffer(BackendResource* buffer, uint64_t offset,
